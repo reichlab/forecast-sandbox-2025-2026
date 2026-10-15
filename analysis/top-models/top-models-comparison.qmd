@@ -58,7 +58,7 @@ season_of <- function(date) {
   paste0(y, "/", substr(y + 1, 3, 4))
 }
 locations <- readr::read_csv(file.path(hub_path, "auxiliary-data/locations.csv"), show_col_types = FALSE) |>
-  select(location, location_name)
+  select(abbreviation, location, location_name)
 ```
 
 ## Data
@@ -120,7 +120,8 @@ Scores recomputed here with `hubEvals::score_model_out()` on the common forecast
 
 ```{r scores}
 oracle_q <- oracle |> filter(output_type == "quantile" | is.na(output_type_id))
-scores <- score_model_out(model_out, oracle_q, metrics = c("wis", "interval_coverage_50", "interval_coverage_95"),
+scores <- score_model_out(model_out, oracle_q, metrics = c("wis", "dispersion", "overprediction", "underprediction",
+                                      "interval_coverage_50", "interval_coverage_95"),
                           summarize = FALSE, transform = scoringutils::log_shift, transform_append = TRUE,
                           offset = 1) |>
   as_tibble() |>
@@ -255,15 +256,48 @@ knitr::kable(bind_rows(cases |> mutate(set = "largest spread"), cases_big |> mut
                transmute(set, location_name, reference_date, season, spread = round(spread, 2), `mean median` = round(size)))
 ```
 
+The hub's target data hold only the final, fully revised counts. To show what the models actually saw, the plots also show the NHSN data as published on the forecast date: the latest weekly release on or before the reference date, from the Reich Lab archive of NHSN snapshots (`hhs-*.csv` before November 2024, `nhsn-*.csv` after), the same archive the models load their data from.
+
+```{r vintages}
+s3 <- "https://infectious-disease-data.s3.amazonaws.com/"
+list_snapshots <- function(prefix, pattern) {
+  x <- paste(readLines(paste0(s3, "?list-type=2&prefix=", prefix), warn = FALSE), collapse = "")
+  keys <- gsub("</?Key>", "", regmatches(x, gregexpr("<Key>[^<]*</Key>", x))[[1]])
+  keys <- keys[grepl(pattern, basename(keys))]
+  tibble(key = keys, as_of = as.Date(regmatches(basename(keys), regexpr("[0-9]{4}-[0-9]{2}-[0-9]{2}", basename(keys)))))
+}
+snapshots <- bind_rows(list_snapshots("data-raw/influenza-hhs/", "^hhs-[0-9-]{10}\\.csv$"),
+                       list_snapshots("data-raw/influenza-nhsn/", "^nhsn-[0-9-]{10}\\.csv$"))
+read_vintage <- function(ref) {
+  snap <- snapshots |> filter(as_of <= ref) |> slice_max(as_of, n = 1, with_ties = FALSE)
+  d <- readr::read_csv(paste0(s3, snap$key), show_col_types = FALSE, col_types = readr::cols(.default = "c"))
+  d <- if ("inc" %in% names(d)) {
+    transmute(d, location, date = as.Date(date), value = as.numeric(inc))
+  } else {
+    transmute(d, abbreviation = ifelse(`Geographic aggregation` == "USA", "US", `Geographic aggregation`),
+              date = as.Date(`Week Ending Date`), value = as.numeric(`Total Influenza Admissions`)) |>
+      inner_join(select(locations, abbreviation, location), by = "abbreviation") |> select(-abbreviation)
+  }
+  mutate(d, as_of = snap$as_of)
+}
+case_dates <- unique(c(cases$reference_date, cases_big$reference_date))
+vintages <- purrr::map_dfr(case_dates, \(r) read_vintage(r) |> mutate(reference_date = r))
+```
+
 ```{r case-plots}
 #| fig-height: 9
 plot_case <- function(loc, ref) {
   f <- fc |> filter(location == loc, reference_date == ref, model_id %in% TOP)
-  obs <- truth |> filter(location == loc, target_end_date >= ref - 70, target_end_date <= ref + 35)
+  obs <- truth |> filter(location == loc, target_end_date >= ref - 70, target_end_date <= ref + 35) |>
+    transmute(date = target_end_date, value = oracle_value, data = "final")
+  pub <- vintages |> filter(location == loc, reference_date == ref, date >= ref - 70) |>
+    transmute(date, value, data = "as published on the forecast date", as_of)
+  dat <- bind_rows(obs, pub)
   dodge <- position_dodge(width = 4)
   ggplot() +
-    geom_line(data = obs, aes(target_end_date, oracle_value), color = "grey30") +
-    geom_point(data = obs, aes(target_end_date, oracle_value), color = "grey30", size = 1) +
+    geom_line(data = dat, aes(date, value, linetype = data, group = data), color = "grey20") +
+    geom_point(data = pub, aes(date, value), color = "grey20", size = 1.2, shape = 1) +
+    scale_linetype_manual(NULL, values = c(final = "solid", "as published on the forecast date" = "22")) +
     geom_vline(xintercept = ref, linetype = 3) +
     geom_linerange(data = f, aes(target_end_date, ymin = q0.025, ymax = q0.975, color = model),
                    position = dodge, linewidth = 0.6, alpha = 0.5) +
@@ -272,7 +306,7 @@ plot_case <- function(loc, ref) {
     geom_point(data = f, aes(target_end_date, q0.5, color = model), position = dodge, size = 1.8) +
     scale_color_manual(NULL, values = TOP_COLORS) + scale_y_continuous(labels = comma) +
     labs(title = paste0(locations$location_name[locations$location == loc], ", forecast date ", format(ref, "%b %d %Y")),
-         x = NULL, y = "weekly admissions")
+         subtitle = paste("data as published", format(pub$as_of[1], "%b %d %Y")), x = NULL, y = "weekly admissions")
 }
 wrap_plots(purrr::map2(cases$location, cases$reference_date, plot_case), ncol = 2) +
   plot_layout(guides = "collect") + plot_annotation(title = "Largest spread overall") & theme(legend.position = "bottom")
@@ -285,7 +319,7 @@ wrap_plots(purrr::map2(cases_big$location, cases_big$reference_date, plot_case),
   theme(legend.position = "bottom")
 ```
 
-Points are medians, thick bars 50% intervals and thin bars 95% intervals; the black line is the observed (final) data and the dotted line the forecast date.
+Points are medians, thick bars 50% intervals and thin bars 95% intervals. The solid line is the final data, the dashed line with open circles the data as published when the forecast was made, and the dotted vertical line the forecast date.
 
 ```{r case-scores}
 case_scores <- scores |> semi_join(bind_rows(cases, cases_big), by = c("location", "reference_date")) |>
@@ -298,13 +332,33 @@ knitr::kable(case_scores |> arrange(location_name, natural) |>
              caption = "Mean WIS over horizons 0–3 for the plotted cases")
 ```
 
-The largest disagreement of all, Alabama on 2026-01-31, comes from a reporting problem: the NHSN release used for that forecast reported the latest week near zero, while the final data show about 260 admissions that week and a second peak of about 440. All four models forecast far too low; `gbqr_5src_nihflu_otid10`, with its higher and wider forecast, was much less wrong (log-WIS `r round(case_scores$log_shift[case_scores$location == "01" & case_scores$model == "gbqr_5src_nihflu_otid10"], 2)` vs `r round(min(case_scores$log_shift[case_scores$location == "01" & case_scores$model != "gbqr_5src_nihflu_otid10"]), 2)`–`r round(max(case_scores$log_shift[case_scores$location == "01" & case_scores$model != "gbqr_5src_nihflu_otid10"]), 2)`). The other low-count cases go the other way: early in 2023/24 in Maine and late in 2025/26 in Ohio and Oregon, the narrower spatial models were closest and nihflu (and `gbqr_4src` in Maine) were too high or too wide.
+```{r vintage-check}
+# the latest week as published when each forecast was made, vs the week before it and the final value
+vint_last <- vintages |> group_by(reference_date, location) |> arrange(date) |>
+  mutate(week_before = lag(value)) |> filter(date == max(date)) |> ungroup() |>
+  select(reference_date, location, date, week_before, published = value)
+vint_tab <- bind_rows(cases, cases_big) |> distinct(location, reference_date, location_name) |>
+  left_join(vint_last, by = c("reference_date", "location")) |>
+  left_join(truth, by = c("location", "date" = "target_end_date")) |>
+  mutate(revision = oracle_value / published - 1)
+knitr::kable(vint_tab |> arrange(desc(abs(revision))) |>
+               transmute(location_name, reference_date, `latest week` = date, `week before (published)` = week_before,
+                         `latest week (published)` = published, `latest week (final)` = oracle_value,
+                         `revised by` = percent(revision, 1)),
+             caption = "The most recent week as published when each forecast was made, and its final value")
+```
+
+In `r sum(vint_tab$revision > 0.2)` of the `r nrow(vint_tab)` cases, the most recent week was under-reported by more than 20% when the forecast was made, so the published data showed a drop that was not real. That is the "downtick" the models reacted to.
+
+The largest disagreement of all, Alabama on 2026-01-31, is the extreme case: the release used for that forecast reported `r vint_tab$published[vint_tab$location == "01"]` admissions for the latest week, against a final count of `r vint_tab$oracle_value[vint_tab$location == "01"]` (and a second peak of about 440 a few weeks later). All four models forecast far too low; `gbqr_5src_nihflu_otid10`, with its higher and wider forecast, was much less wrong (log-WIS `r round(case_scores$log_shift[case_scores$location == "01" & case_scores$model == "gbqr_5src_nihflu_otid10"], 2)` vs `r round(min(case_scores$log_shift[case_scores$location == "01" & case_scores$model != "gbqr_5src_nihflu_otid10"]), 2)`–`r round(max(case_scores$log_shift[case_scores$location == "01" & case_scores$model != "gbqr_5src_nihflu_otid10"]), 2)`). The other low-count cases go the other way: early in 2023/24 in Maine and late in 2025/26 in Ohio and Oregon, the narrower spatial models were closest and nihflu (and `gbqr_4src` in Maine) were too high or too wide.
 
 The cases with larger counts show the same trade-off at a scale that matters for WIS, and no model wins them all:
 
-- **Arizona, 2024-12-28** (the record 2024/25 season): the observed counts kept rising to the peak a week later, while all four models forecast a decline. `gbqr_5src_nihflu_otid10`, the highest, was least wrong (log-WIS `r round(case_scores$log_shift[case_scores$location == "04" & case_scores$model == "gbqr_5src_nihflu_otid10"], 2)` vs `r prange(case_scores$log_shift[case_scores$location == "04" & case_scores$model != "gbqr_5src_nihflu_otid10"], function(x) round(x, 2))` for the others).
+- **Arizona, 2024-12-28** (the record 2024/25 season): the latest week was published as `r comma(vint_tab$published[vint_tab$location == "04"])` admissions, down from `r comma(vint_tab$week_before[vint_tab$location == "04"])` the week before, but its final count was `r comma(vint_tab$oracle_value[vint_tab$location == "04"])`, and the season peaked a week later. All four models took the drop at face value and forecast a decline. `gbqr_5src_nihflu_otid10`, the highest, was least wrong (log-WIS `r round(case_scores$log_shift[case_scores$location == "04" & case_scores$model == "gbqr_5src_nihflu_otid10"], 2)` vs `r prange(case_scores$log_shift[case_scores$location == "04" & case_scores$model != "gbqr_5src_nihflu_otid10"], function(x) round(x, 2))` for the others).
 - **Texas, 2023-11-04** (early rise): `gbqr_4src` and nihflu forecast a fast rise and the spatial models a flat course. The observed rise was slow at first, and the spatial models scored best.
-- **New York and Georgia, 2026-01-24** (after the peak): nihflu stayed high and wide. In New York counts kept falling and nihflu scored worst by a wide margin; in Georgia counts levelled off and then rose again, and `gbqr_4src` and nihflu scored best.
+- **New York and Georgia, 2026-01-24** (after the peak): the latest week was under-reported in both (by `r percent(vint_tab$revision[vint_tab$location == "36"], 1)` and `r percent(vint_tab$revision[vint_tab$location == "13"], 1)`), exaggerating the decline. The spatial models followed the published drop most closely, and nihflu stayed high and wide. In New York the decline was real and continued, and nihflu scored worst by a wide margin; in Georgia counts levelled off and then rose again, and `gbqr_4src` and nihflu scored best.
+
+So much of the visible disagreement comes down to how far each model trusts the most recent, still incomplete week. The spatial models follow it most closely, which pays off when the drop is real and costs a lot when it is a reporting artifact; nihflu's higher, wider forecasts are more robust to artifacts but miss real declines.
 
 ## 4. Do forecast differences translate into score differences?
 
@@ -361,7 +415,127 @@ knitr::kable(wins |> mutate(across(where(is.double), ~ round(.x, 3))),
 
 Where two top models' medians differ by more than 10%, neither wins most of the time: the first model is better on log-WIS in `r percent(min(wins[["first model better (log-WIS)"]]), 1)`–`r percent(max(wins[["first model better (log-WIS)"]]), 1)` of these forecasts. But the wins are not symmetric in size. Against `gbqr_5src_nihflu_otid10`, the other three models win about half of the forecasts where they disagree, yet lose on average, especially on natural-scale WIS, because nihflu's wins include some large ones (like Alabama above) while its losses are mostly in low-count weeks. That is how nihflu leads clearly on WIS while being close to the others on log-WIS.
 
-## 5. Does adding WISAR help?
+## 5. What kinds of errors? Dispersion, over- and underprediction
+
+WIS is the sum of three parts: **dispersion** (the width of the forecast distribution, paid every time), **overprediction** and **underprediction** (paid when the observation falls above or below the forecast's quantiles). Comparing these across models and over the course of the season shows what kind of error each model makes. Interval coverage shows the same from the calibration side: coverage below the nominal level means intervals that are too narrow (under-dispersed), above it too wide (over-dispersed).
+
+```{r decomp}
+#| fig-height: 5
+comp_levels <- c("underprediction", "overprediction", "dispersion")
+comp_colors <- c(underprediction = "#2a78d6", overprediction = "#eb6834", dispersion = "#b7bdc6")
+decomp <- scores |> filter(model_id %in% c(TOP, PAIRS$ensemble, WISAR)) |>
+  group_by(model, scale) |>
+  summarise(across(c(dispersion, overprediction, underprediction), mean), .groups = "drop") |>
+  pivot_longer(all_of(comp_levels), names_to = "component") |>
+  mutate(component = factor(component, levels = comp_levels),
+         scale = factor(ifelse(scale == "natural", "WIS", "log-scale WIS"), levels = c("WIS", "log-scale WIS")))
+mod_order <- decomp |> filter(scale == "log-scale WIS") |> group_by(model) |> summarise(v = sum(value)) |> arrange(desc(v)) |> pull(model)
+ggplot(decomp, aes(value, factor(model, levels = mod_order), fill = component)) +
+  geom_col(width = 0.7) + facet_wrap(~scale, scales = "free_x") +
+  scale_fill_manual(NULL, values = comp_colors) +
+  labs(title = "Mean WIS split into its three parts", x = "mean score (lower is better)", y = NULL)
+```
+
+```{r decomp-numbers}
+sh_tot <- decomp |> group_by(model, scale) |> mutate(share = value / sum(value)) |> ungroup()
+und <- function(m, sc) sh_tot$share[sh_tot$model == m & sh_tot$scale == sc & sh_tot$component == "underprediction"]
+dsp <- function(m, sc) sh_tot$share[sh_tot$model == m & sh_tot$scale == sc & sh_tot$component == "dispersion"]
+others <- setdiff(short(TOP), "gbqr_5src_nihflu_otid10")
+```
+
+Underprediction is the largest part of WIS for every model: `r prange(sapply(others, und, sc = "WIS"))` of natural-scale WIS for the three GBQR models other than nihflu and `r percent(und("gbqr_5src_nihflu_otid10", "WIS"), 1)` for nihflu, which instead spends more on dispersion (`r percent(dsp("gbqr_5src_nihflu_otid10", "WIS"), 1)` vs `r prange(sapply(others, dsp, sc = "WIS"))`). Adding WISAR shifts every model further toward underprediction, and WISAR6 alone has the largest underprediction share (`r percent(und(short(WISAR), "WIS"), 1)`). On the log scale the three parts are more balanced, because the large under-predicted peaks in big states weigh less.
+
+```{r decomp-phase}
+#| fig-height: 6
+dp <- scores |> filter(model_id %in% TOP) |>
+  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+            by = c("location", "reference_date", "horizon")) |>
+  filter(!is.na(phase)) |>
+  group_by(model, scale, phase) |>
+  summarise(across(c(dispersion, overprediction, underprediction), mean), n = n(), .groups = "drop") |>
+  pivot_longer(all_of(comp_levels), names_to = "component") |>
+  mutate(component = factor(component, levels = comp_levels),
+         scale = factor(ifelse(scale == "natural", "WIS", "log-scale WIS"), levels = c("WIS", "log-scale WIS")))
+ggplot(dp, aes(model, value, fill = component)) +
+  geom_col(width = 0.75) + facet_grid(scale ~ phase, scales = "free_y") +
+  scale_fill_manual(NULL, values = comp_colors) +
+  labs(title = "WIS components by epidemic phase, top four models", x = NULL, y = "mean score") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+```{r phase-numbers}
+ph_sh <- dp |> group_by(model, scale, phase) |> mutate(share = value / sum(value)) |> ungroup()
+ps <- function(ph, comp, sc = "WIS") ph_sh$share[ph_sh$phase == ph & ph_sh$component == comp & ph_sh$scale == sc]
+psm <- function(m, ph, comp, sc = "WIS") ph_sh$share[ph_sh$model == m & ph_sh$phase == ph & ph_sh$component == comp & ph_sh$scale == sc]
+```
+
+The kind of error changes over the season, the same way for all four models:
+
+- **Before and at the peak, the models under-predict.** On the natural scale, underprediction makes up `r prange(c(ps(phase_levels[1], "underprediction"), ps(phase_levels[2], "underprediction")))` of WIS before the peak and `r prange(ps("peak week", "underprediction"))` in the peak week; overprediction is nearly absent. The models are too slow to follow the rise.
+- **After the peak, overprediction takes over** (`r prange(ps("1-4 wk after", "overprediction"))` of WIS in the four weeks after the peak): the models are too slow to follow the decline.
+- **nihflu's wider forecasts pay off mainly early in the season,** where its underprediction share is lowest (`r percent(psm("gbqr_5src_nihflu_otid10", phase_levels[1], "underprediction", "log-scale WIS"), 1)` of log-scale WIS more than four weeks before the peak, vs `r prange(sapply(others, psm, ph = phase_levels[1], comp = "underprediction", sc = "log-scale WIS"))` for the others).
+
+```{r coverage-phase}
+#| fig-height: 4.5
+cov <- scores |> filter(scale == "natural", model_id %in% c(TOP, WISAR)) |>
+  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+            by = c("location", "reference_date", "horizon")) |>
+  filter(!is.na(phase)) |>
+  group_by(model, phase) |>
+  summarise(`50% interval` = mean(interval_coverage_50), `95% interval` = mean(interval_coverage_95), .groups = "drop") |>
+  pivot_longer(c(`50% interval`, `95% interval`), names_to = "interval", values_to = "coverage")
+ggplot(cov, aes(phase, coverage, color = model, group = model)) +
+  geom_hline(data = tibble(interval = c("50% interval", "95% interval"), nominal = c(0.5, 0.95)),
+             aes(yintercept = nominal), linetype = 2, color = "grey50") +
+  geom_line() + geom_point(size = 2) + facet_wrap(~interval, scales = "free_y") +
+  scale_color_manual(NULL, values = c(TOP_COLORS, setNames("#6b7280", short(WISAR)))) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Interval coverage by epidemic phase (dashed: nominal)", x = NULL, y = "coverage") +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+```{r coverage-numbers}
+cv <- function(m, ph, int) cov$coverage[cov$model == m & cov$phase == ph & cov$interval == int]
+```
+
+Coverage tells the same story from the calibration side. All models are **under-dispersed around the peak**: 95% intervals cover only `r prange(sapply(short(TOP), cv, ph = "peak week", int = "95% interval"))` of peak-week observations (WISAR6 alone `r percent(cv(short(WISAR), "peak week", "95% interval"), 1)`), and 50% intervals `r prange(sapply(short(TOP), cv, ph = "peak week", int = "50% interval"))`. Before the peak coverage is also below nominal; after the peak it is close to nominal for the 95% intervals. nihflu has the best coverage in every phase, and is the only model near nominal before the peak (`r percent(cv("gbqr_5src_nihflu_otid10", phase_levels[1], "95% interval"), 1)` for 95% intervals more than four weeks before the peak).
+
+So the costly errors are **under-prediction with intervals that are too narrow, as the season rises and peaks**, which is exactly when an under-reported latest week (previous section) does the most damage.
+
+```{r decomp-wisar}
+#| fig-height: 5
+dw <- purrr::pmap_dfr(PAIRS, function(component, ensemble) {
+  sc <- scores |> filter(model_id %in% c(component, ensemble)) |>
+    left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+              by = c("location", "reference_date", "horizon")) |>
+    filter(!is.na(phase)) |>
+    group_by(model_id, scale, phase) |>
+    summarise(across(c(dispersion, overprediction, underprediction), mean), .groups = "drop")
+  inner_join(sc |> filter(model_id == ensemble) |> select(-model_id),
+             sc |> filter(model_id == component) |> select(-model_id),
+             by = c("scale", "phase"), suffix = c("_e", "_c")) |>
+    transmute(component = short(component), scale, phase,
+              dispersion = dispersion_e - dispersion_c, overprediction = overprediction_e - overprediction_c,
+              underprediction = underprediction_e - underprediction_c)
+}) |>
+  pivot_longer(all_of(comp_levels), names_to = "part") |>
+  mutate(part = factor(part, levels = comp_levels))
+ggplot(dw |> filter(scale == "log_shift"), aes(phase, value, fill = part)) +
+  geom_hline(yintercept = 0, color = "grey50") + geom_col(width = 0.75) +
+  facet_wrap(~component, nrow = 1) + scale_fill_manual(NULL, values = comp_colors) +
+  labs(title = "What adding WISAR changes: log-scale WIS components, ensemble minus GBQR component",
+       subtitle = "above 0 = the WISAR ensemble scores worse on that part", x = NULL, y = "change in mean log-scale WIS") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+```{r decomp-wisar-numbers}
+dwl <- dw |> filter(scale == "log_shift")
+dv <- function(ph, part) dwl$value[dwl$phase == ph & dwl$part == part]
+```
+
+This is where the WISAR effects come from. At the peak, adding WISAR increases underprediction (by `r prange(dv("peak week", "underprediction"), function(x) round(x, 3))` in mean log-scale WIS) with almost no offsetting change in the other parts; more than four weeks after the peak it reduces overprediction (by `r prange(-dv(phase_levels[5], "overprediction"), function(x) round(x, 3))`) at a small cost in dispersion. Early in the season it trades less underprediction for more overprediction for the three models without scenario trajectories, and simply adds underprediction for nihflu.
+
+## 6. Does adding WISAR help?
 
 Each WISAR ensemble is the equal-weight average of a GBQR model's quantiles and WISAR6's. Below, each ensemble is compared with its GBQR component on the same forecasts: ratio of mean scores (below 1 = the ensemble with WISAR is better).
 
@@ -505,4 +679,5 @@ ov <- overall |> filter(season == "all")
 - **The top models are close on average, but their forecasts are not interchangeable.** Medians typically differ by about ±`r round(100 * median(sp))`%, but by more than 25% in `r percent(mean(disagree$range_ratio > 1.25), 1)` of forecasts, most often early in the season and at longer horizons.
 - **The differences are systematic.** `gbqr_5src_nihflu_otid10` (trained with scenario trajectories) is consistently wider and better calibrated; the spatial models are low and narrow early in the season.
 - **Score gaps come from a minority of forecasts.** The 10% of forecasts where two top models disagree most account for `r percent(min(top10$share), 1)`–`r percent(max(top10$share), 1)` of their total log-WIS difference. nihflu's lead on WIS rests on a few large wins in unusual situations, such as Alabama's reporting artifact.
+- **The costly errors are under-prediction with intervals that are too narrow, as the season rises and peaks** (peak-week 95% coverage `r prange(sapply(short(TOP), cv, ph = "peak week", int = "95% interval"))`); after the peak the error turns to over-prediction. Several of the biggest disagreements come from an under-reported latest week, which the spatial models follow most closely.
 - **Adding WISAR does not help overall** (WIS `r percent(min(ow$ratio[ow$metric == "WIS"]) - 1, 1)` to `r percent(max(ow$ratio[ow$metric == "WIS"]) - 1, 1)` worse; log-WIS about even). It helps far from the peak, in 2024/25, and in western states, and hurts around the peak, where it pulls forecasts down. A combination that gives WISAR weight only away from the peak could keep the gains without the losses.
