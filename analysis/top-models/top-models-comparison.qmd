@@ -86,9 +86,9 @@ common <- model_out |> distinct(model_id, across(all_of(keys))) |> count(across(
 model_out <- semi_join(model_out, common, by = keys)
 ```
 
-The analysis uses the sandbox hub at `r hub_path` (read with `hubData::connect_hub()` and `connect_target_oracle_output()`), the weekly incident flu hospitalization target, and the same forecasts as the dashboard's main table: the 50 states and DC (no US or Puerto Rico), horizons 0–3, and the `r length(eval_dates)` reference dates of the three seasons. To compare like with like, it keeps only forecasts that all `r length(MODELS)` focal models made: `r comma(nrow(common))` location × reference date × horizon forecasts on `r n_distinct(common$reference_date)` reference dates (`gbqr_4src_spatial` and its WISAR ensemble lack `r length(eval_dates) - n_distinct(common$reference_date)` dates in 2024/25).
+The analysis uses the sandbox hub at `r hub_path` (read with `hubData::connect_hub()` and `connect_target_oracle_output()`), the weekly incident flu hospitalization target, and the same forecasts as the dashboard's main table: the 50 states and DC (no US or Puerto Rico), horizons 0–3, and the `r length(eval_dates)` reference dates of the three seasons. To compare like with like, it keeps only forecasts that all `r length(MODELS)` focal models made: `r comma(nrow(common))` location × reference date × horizon forecasts on `r n_distinct(common$reference_date)` reference dates`r if (n_distinct(common$reference_date) < length(eval_dates)) paste0(" (", length(eval_dates) - n_distinct(common$reference_date), " reference dates are missing for at least one model)") else ""`.
 
-Each forecast is summarized by its median and its 50% and 95% intervals, and joined to the observed value and to the observed peak of that location's season (the largest weekly count from August to July).
+Each forecast is summarized by its median and its 50% and 95% intervals, joined to the observed value, and labelled with the calendar month of its target week (its target end date). Results that change over the season are shown by that month rather than by position relative to the peak: the month is known when a forecast is made, while the timing of the peak is not, so month-by-month results translate directly into decisions such as how to weight models at different times of year.
 
 ```{r summaries}
 q_wide <- model_out |>
@@ -99,17 +99,12 @@ q_wide <- model_out |>
 
 truth <- oracle |> filter(output_type == "quantile" | is.na(output_type_id)) |>
   distinct(location, target_end_date, oracle_value)
-peaks <- truth |> mutate(season = season_of(target_end_date)) |>
-  group_by(location, season) |> slice_max(oracle_value, n = 1, with_ties = FALSE) |>
-  ungroup() |> transmute(location, season, peak_date = target_end_date, peak_value = oracle_value)
-
-phase_levels <- c("> 4 wk before peak", "1-4 wk before", "peak week", "1-4 wk after", "> 4 wk after")
+# stratify by the calendar month of the target week (known in advance, unlike the timing of the peak)
+month_levels <- c("Oct", "Nov", "Dec", "Jan", "Feb", "Mar", "Apr", "May", "Jun")
 fc <- q_wide |>
   left_join(truth, by = c("location", "target_end_date")) |>
-  mutate(season = season_of(reference_date)) |>
-  left_join(peaks, by = c("location", "season")) |>
-  mutate(wk_from_peak = as.numeric(target_end_date - peak_date) / 7,
-         phase = cut(wk_from_peak, c(-Inf, -4.5, -0.5, 0.5, 4.5, Inf), labels = phase_levels),
+  mutate(season = season_of(reference_date),
+         month = factor(month.abb[as.integer(format(target_end_date, "%m"))], levels = month_levels),
          level = ifelse(location == "US", "US", "state"),
          model = short(model_id))
 ```
@@ -145,7 +140,7 @@ knitr::kable(tab |> mutate(across(c(rel_wis, rel_log), ~ round(.x, 3)), across(c
              caption = "Relative to FluSight-baseline on the common forecasts (lower is better)")
 ```
 
-Because every model is scored on the same forecasts here, relative skill is simply the ratio of a model's mean score to the baseline's. Values differ a little from the dashboard, which scores each model on all of its own forecasts (including the 8 dates `gbqr_4src_spatial` lacks). The four top models are within `r percent(max(tab$rel_wis[tab$model %in% short(TOP)]) / min(tab$rel_wis[tab$model %in% short(TOP)]) - 1, 1)` of each other on WIS and `r percent(max(tab$rel_log[tab$model %in% short(TOP)]) / min(tab$rel_log[tab$model %in% short(TOP)]) - 1, 1)` on log-WIS. The rest of the notebook asks whether that is because their forecasts are nearly the same, or because they differ in ways that largely cancel out.
+Because every model is scored on the same forecasts here, relative skill is simply the ratio of a model's mean score to the baseline's. Values can differ slightly from the dashboard, which computes relative skill pairwise over each pair of models' shared forecasts. The four top models are within `r percent(max(tab$rel_wis[tab$model %in% short(TOP)]) / min(tab$rel_wis[tab$model %in% short(TOP)]) - 1, 1)` of each other on WIS and `r percent(max(tab$rel_log[tab$model %in% short(TOP)]) / min(tab$rel_log[tab$model %in% short(TOP)]) - 1, 1)` on log-WIS. The rest of the notebook asks whether that is because their forecasts are nearly the same, or because they differ in ways that largely cancel out.
 
 ## 2. How different are the top models' forecasts?
 
@@ -154,8 +149,7 @@ For each forecast, the spread of the four top models' medians is measured as the
 ```{r disagreement}
 top_fc <- fc |> filter(model_id %in% TOP)
 disagree <- top_fc |>
-  group_by(location, reference_date, horizon, target_end_date, level, season, phase,
-           wk_from_peak, oracle_value) |>
+  group_by(location, reference_date, horizon, target_end_date, level, season, month, oracle_value) |>
   summarise(spread = sd(log1p(q0.5)), range_ratio = max(q0.5 + 1) / min(q0.5 + 1), .groups = "drop")
 
 p1 <- ggplot(disagree |> filter(level == "state"), aes(spread)) +
@@ -164,11 +158,11 @@ p1 <- ggplot(disagree |> filter(level == "state"), aes(spread)) +
   coord_cartesian(xlim = c(0, 0.6)) +
   labs(title = "Spread of the four top models' medians", subtitle = "state-level forecasts; dashed: median and 90th percentile",
        x = "SD of log(median + 1) across the four models", y = "forecasts")
-p2 <- disagree |> filter(level == "state", !is.na(phase)) |>
-  ggplot(aes(phase, spread, fill = factor(horizon))) +
+p2 <- disagree |> filter(level == "state", !is.na(month)) |>
+  ggplot(aes(month, spread, fill = factor(horizon))) +
   geom_boxplot(outlier.shape = NA, linewidth = 0.3) + coord_cartesian(ylim = c(0, 0.5)) +
   scale_fill_brewer("horizon", palette = "Blues") +
-  labs(title = "Spread by epidemic phase and horizon", x = NULL, y = "spread") +
+  labs(title = "Spread by month of the target week and horizon", x = NULL, y = "spread") +
   theme(axis.text.x = element_text(angle = 20, hjust = 1))
 p1 + p2
 ```
@@ -176,10 +170,13 @@ p1 + p2
 ```{r disagree-numbers}
 sp <- disagree$spread
 sp_h <- disagree |> group_by(horizon) |> summarise(m = median(spread))
-sp_ph <- disagree |> filter(!is.na(phase)) |> group_by(phase) |> summarise(m = median(spread))
+sp_m <- disagree |> filter(!is.na(month)) |> group_by(month) |> summarise(m = median(spread))
+sp_hi <- sp_m |> slice_max(m, n = 2)
+sp_lo <- sp_m |> slice_min(m, n = 1)
+mlist <- function(x) paste(as.character(x), collapse = " and ")
 ```
 
-The typical spread is `r round(median(sp), 3)`: the four medians are usually within roughly ±`r round(100 * median(sp))`% of each other. But the tail is long: for `r percent(mean(disagree$range_ratio > 1.25), 1)` of forecasts the highest median is more than 25% above the lowest, and for `r percent(mean(disagree$range_ratio > 1.5), 1)` more than 50% above. Disagreement grows steadily with horizon (median spread `r round(sp_h$m[1], 3)` at horizon 0, `r round(sp_h$m[4], 3)` at horizon 3) and is largest early in the season, more than four weeks before the peak (median `r round(sp_ph$m[1], 3)`), when counts are low and the models are extrapolating. Around and after the peak they agree more closely (`r round(min(sp_ph$m[3:5]), 3)`–`r round(max(sp_ph$m[3:5]), 3)`).
+The typical spread is `r round(median(sp), 3)`: the four medians are usually within roughly ±`r round(100 * median(sp))`% of each other. But the tail is long: for `r percent(mean(disagree$range_ratio > 1.25), 1)` of forecasts the highest median is more than 25% above the lowest, and for `r percent(mean(disagree$range_ratio > 1.5), 1)` more than 50% above. Disagreement grows steadily with horizon (median spread `r round(sp_h$m[1], 3)` at horizon 0, `r round(sp_h$m[4], 3)` at horizon 3) and changes over the season: it is largest in `r mlist(sp_hi$month)` (median `r prange(sp_hi$m, function(x) round(x, 3))`), when counts are still low and the models are extrapolating the start of the season, and smallest in `r sp_lo$month` (`r round(sp_lo$m, 3)`).
 
 ### Systematic differences
 
@@ -191,15 +188,15 @@ rel <- top_fc |>
   group_by(location, reference_date, horizon) |>
   mutate(med_dev = log1p(q0.5) - mean(log1p(q0.5)),
          width_dev = log((q0.975 - q0.025 + 1)) - mean(log(q0.975 - q0.025 + 1))) |>
-  ungroup() |> filter(level == "state", !is.na(phase))
-sys_tab <- rel |> group_by(model, phase) |>
+  ungroup() |> filter(level == "state", !is.na(month))
+sys_tab <- rel |> group_by(model, month) |>
   summarise(median_bias = mean(med_dev), width = mean(width_dev), .groups = "drop")
-pa <- ggplot(sys_tab, aes(phase, median_bias, color = model, group = model)) +
+pa <- ggplot(sys_tab, aes(month, median_bias, color = model, group = model)) +
   geom_hline(yintercept = 0, color = "grey50") + geom_line(linewidth = 1) + geom_point(size = 2) +
   scale_color_manual(NULL, values = TOP_COLORS) + scale_y_continuous(labels = function(x) percent(exp(x) - 1, 1)) +
   labs(title = "Median relative to the other top models", x = NULL, y = "median vs mean of top 4") +
   theme(axis.text.x = element_text(angle = 20, hjust = 1))
-pb <- ggplot(sys_tab, aes(phase, width, color = model, group = model)) +
+pb <- ggplot(sys_tab, aes(month, width, color = model, group = model)) +
   geom_hline(yintercept = 0, color = "grey50") + geom_line(linewidth = 1) + geom_point(size = 2) +
   scale_color_manual(NULL, values = TOP_COLORS) + scale_y_continuous(labels = function(x) percent(exp(x) - 1, 1)) +
   labs(title = "95% interval width relative to the others", x = NULL, y = "width vs mean of top 4") +
@@ -209,9 +206,15 @@ pb <- ggplot(sys_tab, aes(phase, width, color = model, group = model)) +
 
 The differences are systematic, not just noise:
 
-- **`gbqr_5src_nihflu_otid10` is the wide one.** It is the only top model trained with Scenario Modeling Hub trajectories, and its 95% intervals are wider than the others' in every phase: on average `r percent(exp(mean(rel$width_dev[rel$model == "gbqr_5src_nihflu_otid10"])) - 1, 1)` wider, and `r percent(exp(sys_tab$width[sys_tab$model == "gbqr_5src_nihflu_otid10" & sys_tab$phase == phase_levels[1]]) - 1, 1)` wider more than four weeks before the peak. Its medians are also higher, by `r percent(exp(sys_tab$median_bias[sys_tab$model == "gbqr_5src_nihflu_otid10" & sys_tab$phase == phase_levels[1]]) - 1, 1)` early in the season, though that varies by season (next figure). It is also the best calibrated of the four (95% coverage `r percent(tab$cov95[tab$model == "gbqr_5src_nihflu_otid10"], 1)` vs `r prange(tab$cov95[tab$model %in% setdiff(short(TOP), "gbqr_5src_nihflu_otid10")])` for the other three).
-- **The two spatial models are the low, narrow ones early in the season:** about `r percent(exp(sys_tab$median_bias[sys_tab$model == "gbqr_3src_spatial" & sys_tab$phase == phase_levels[1]]) - 1, 1)` (median) and `r percent(exp(sys_tab$width[sys_tab$model == "gbqr_3src_spatial" & sys_tab$phase == phase_levels[1]]) - 1, 1)` (95% width) for `gbqr_3src_spatial` more than four weeks before the peak, with `gbqr_4src` in between.
-- **After the peak the four converge,** apart from nihflu's wider intervals.
+```{r systematic-numbers}
+nih <- "gbqr_5src_nihflu_otid10"
+sv <- function(m, mo, v) exp(sys_tab[[v]][sys_tab$model == m & sys_tab$month == mo]) - 1
+nih_m <- sys_tab |> filter(model == nih) |> mutate(w = exp(width) - 1, b = exp(median_bias) - 1)
+```
+
+- **`gbqr_5src_nihflu_otid10` is the wide one.** It is the only top model trained with Scenario Modeling Hub trajectories. Its 95% intervals are on average `r percent(exp(mean(rel$width_dev[rel$model == nih])) - 1, 1)` wider than the others'`r if (all(nih_m$w > 0)) ", wider in every month" else ""`, most in `r nih_m$month[which.max(nih_m$w)]` (`r percent(max(nih_m$w), 1)`). Its medians are higher than the others' from October to February (by `r prange(nih_m$b[nih_m$month %in% c("Oct", "Nov", "Dec", "Jan", "Feb")])`) and lower from April to June (by `r prange(-nih_m$b[nih_m$month %in% c("Apr", "May", "Jun")])`): it expects more of the season still to come early on, and a faster end. It is also the best calibrated of the four (95% coverage `r percent(tab$cov95[tab$model == nih], 1)` vs `r prange(tab$cov95[tab$model %in% setdiff(short(TOP), nih)])` for the other three).
+- **In October and November the two spatial models are low and narrow:** `gbqr_3src_spatial`'s medians are `r prange(-sapply(c("Oct", "Nov"), sv, m = "gbqr_3src_spatial", v = "median_bias"))` lower and its 95% intervals `r prange(-sapply(c("Oct", "Nov"), sv, m = "gbqr_3src_spatial", v = "width"))` narrower than the mean of the four, while `gbqr_4src` is the opposite (medians `r prange(sapply(c("Oct", "Nov"), sv, m = "gbqr_4src", v = "median_bias"))` higher).
+- **From December on the four converge,** apart from nihflu's wider intervals. The next figure shows the median comparison by season and horizon.
 
 ```{r systematic-season}
 #| fig-height: 4
@@ -413,7 +416,7 @@ knitr::kable(wins |> mutate(across(where(is.double), ~ round(.x, 3))),
              caption = "Forecasts where the two medians differ by more than 10%: who scores better? (negative difference = first model better)")
 ```
 
-Where two top models' medians differ by more than 10%, neither wins most of the time: the first model is better on log-WIS in `r percent(min(wins[["first model better (log-WIS)"]]), 1)`–`r percent(max(wins[["first model better (log-WIS)"]]), 1)` of these forecasts. But the wins are not symmetric in size. Against `gbqr_5src_nihflu_otid10`, the other three models win about half of the forecasts where they disagree, yet lose on average, especially on natural-scale WIS, because nihflu's wins include some large ones (like Alabama above) while its losses are mostly in low-count weeks. That is how nihflu leads clearly on WIS while being close to the others on log-WIS.
+Where two top models' medians differ by more than 10%, neither wins most of the time: the first model is better on log-WIS in `r percent(min(wins[["first model better (log-WIS)"]]), 1)`–`r percent(max(wins[["first model better (log-WIS)"]]), 1)` of these forecasts. But the wins are not symmetric in size. Against `gbqr_5src_nihflu_otid10`, the other three models win about half of the forecasts where they disagree, yet lose on average, especially on natural-scale WIS, because nihflu's wins include some large ones (like Alabama above) while its losses are mostly in low-count weeks. That is how nihflu leads clearly on WIS, which large counts dominate, while trailing the spatial models on log-WIS.
 
 ## 5. What kinds of errors? Dispersion, over- and underprediction
 
@@ -445,82 +448,84 @@ others <- setdiff(short(TOP), "gbqr_5src_nihflu_otid10")
 
 Underprediction is the largest part of WIS for every model: `r prange(sapply(others, und, sc = "WIS"))` of natural-scale WIS for the three GBQR models other than nihflu and `r percent(und("gbqr_5src_nihflu_otid10", "WIS"), 1)` for nihflu, which instead spends more on dispersion (`r percent(dsp("gbqr_5src_nihflu_otid10", "WIS"), 1)` vs `r prange(sapply(others, dsp, sc = "WIS"))`). Adding WISAR shifts every model further toward underprediction, and WISAR6 alone has the largest underprediction share (`r percent(und(short(WISAR), "WIS"), 1)`). On the log scale the three parts are more balanced, because the large under-predicted peaks in big states weigh less.
 
-```{r decomp-phase}
+```{r decomp-month}
 #| fig-height: 6
 dp <- scores |> filter(model_id %in% TOP) |>
-  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, month),
             by = c("location", "reference_date", "horizon")) |>
-  filter(!is.na(phase)) |>
-  group_by(model, scale, phase) |>
+  filter(!is.na(month)) |>
+  group_by(model, scale, month) |>
   summarise(across(c(dispersion, overprediction, underprediction), mean), n = n(), .groups = "drop") |>
   pivot_longer(all_of(comp_levels), names_to = "component") |>
   mutate(component = factor(component, levels = comp_levels),
          scale = factor(ifelse(scale == "natural", "WIS", "log-scale WIS"), levels = c("WIS", "log-scale WIS")))
 ggplot(dp, aes(model, value, fill = component)) +
-  geom_col(width = 0.75) + facet_grid(scale ~ phase, scales = "free_y") +
+  geom_col(width = 0.75) + facet_grid(scale ~ month, scales = "free_y") +
   scale_fill_manual(NULL, values = comp_colors) +
-  labs(title = "WIS components by epidemic phase, top four models", x = NULL, y = "mean score") +
+  labs(title = "WIS components by month of the target week, top four models", x = NULL, y = "mean score") +
   theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
 ```
 
-```{r phase-numbers}
-ph_sh <- dp |> group_by(model, scale, phase) |> mutate(share = value / sum(value)) |> ungroup()
-ps <- function(ph, comp, sc = "WIS") ph_sh$share[ph_sh$phase == ph & ph_sh$component == comp & ph_sh$scale == sc]
-psm <- function(m, ph, comp, sc = "WIS") ph_sh$share[ph_sh$model == m & ph_sh$phase == ph & ph_sh$component == comp & ph_sh$scale == sc]
+```{r month-numbers}
+ph_sh <- dp |> group_by(model, scale, month) |> mutate(share = value / sum(value)) |> ungroup()
+ps <- function(ph, comp, sc = "WIS") ph_sh$share[ph_sh$month == ph & ph_sh$component == comp & ph_sh$scale == sc]
+psm <- function(m, ph, comp, sc = "WIS") ph_sh$share[ph_sh$model == m & ph_sh$month == ph & ph_sh$component == comp & ph_sh$scale == sc]
 ```
 
 The kind of error changes over the season, the same way for all four models:
 
-- **Before and at the peak, the models under-predict.** On the natural scale, underprediction makes up `r prange(c(ps(phase_levels[1], "underprediction"), ps(phase_levels[2], "underprediction")))` of WIS before the peak and `r prange(ps("peak week", "underprediction"))` in the peak week; overprediction is nearly absent. The models are too slow to follow the rise.
-- **After the peak, overprediction takes over** (`r prange(ps("1-4 wk after", "overprediction"))` of WIS in the four weeks after the peak): the models are too slow to follow the decline.
-- **nihflu's wider forecasts pay off mainly early in the season,** where its underprediction share is lowest (`r percent(psm("gbqr_5src_nihflu_otid10", phase_levels[1], "underprediction", "log-scale WIS"), 1)` of log-scale WIS more than four weeks before the peak, vs `r prange(sapply(others, psm, ph = phase_levels[1], comp = "underprediction", sc = "log-scale WIS"))` for the others).
+- **December and February: underprediction.** On the natural scale it makes up `r prange(ps("Dec", "underprediction"))` of WIS in December and `r prange(ps("Feb", "underprediction"))` in February, with almost no overprediction (`r prange(c(ps("Dec", "overprediction"), ps("Feb", "overprediction")))`): the models are too slow to follow rises, including late and second waves.
+- **January is mixed** (underprediction `r prange(ps("Jan", "underprediction"))`, overprediction `r prange(ps("Jan", "overprediction"))` of WIS): many peaks fall in late December or January, and errors go both ways around them.
+- **March to May: much more overprediction** (`r prange(c(ps("Mar", "overprediction"), ps("Apr", "overprediction"), ps("May", "overprediction")))` of WIS, against at most `r percent(max(c(ps("Dec", "overprediction"), ps("Feb", "overprediction"))), 1)` in December and February): the models are too slow to follow the decline.
+- **October and November** add little to natural-scale WIS but matter on the log scale, and here the models differ: in October `gbqr_4src` and nihflu pay mostly for overprediction (`r prange(c(psm("gbqr_4src", "Oct", "overprediction", "log-scale WIS"), psm(nih, "Oct", "overprediction", "log-scale WIS")))` of log-scale WIS), while in November the spatial models pay mostly for underprediction (`r prange(c(psm("gbqr_3src_spatial", "Nov", "underprediction", "log-scale WIS"), psm("gbqr_4src_spatial", "Nov", "underprediction", "log-scale WIS")))`).
+- **nihflu's wider forecasts pay off in December,** where its underprediction share is lowest (`r percent(psm(nih, "Dec", "underprediction", "log-scale WIS"), 1)` of log-scale WIS, vs `r prange(sapply(others, psm, ph = "Dec", comp = "underprediction", sc = "log-scale WIS"))` for the others).
 
-```{r coverage-phase}
+```{r coverage-month}
 #| fig-height: 4.5
 cov <- scores |> filter(scale == "natural", model_id %in% c(TOP, WISAR)) |>
-  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+  left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, month),
             by = c("location", "reference_date", "horizon")) |>
-  filter(!is.na(phase)) |>
-  group_by(model, phase) |>
+  filter(!is.na(month)) |>
+  group_by(model, month) |>
   summarise(`50% interval` = mean(interval_coverage_50), `95% interval` = mean(interval_coverage_95), .groups = "drop") |>
   pivot_longer(c(`50% interval`, `95% interval`), names_to = "interval", values_to = "coverage")
-ggplot(cov, aes(phase, coverage, color = model, group = model)) +
+ggplot(cov, aes(month, coverage, color = model, group = model)) +
   geom_hline(data = tibble(interval = c("50% interval", "95% interval"), nominal = c(0.5, 0.95)),
              aes(yintercept = nominal), linetype = 2, color = "grey50") +
   geom_line() + geom_point(size = 2) + facet_wrap(~interval, scales = "free_y") +
   scale_color_manual(NULL, values = c(TOP_COLORS, setNames("#6b7280", short(WISAR)))) +
   scale_y_continuous(labels = percent) +
-  labs(title = "Interval coverage by epidemic phase (dashed: nominal)", x = NULL, y = "coverage") +
+  labs(title = "Interval coverage by month of the target week (dashed: nominal)", x = NULL, y = "coverage") +
   theme(axis.text.x = element_text(angle = 20, hjust = 1))
 ```
 
 ```{r coverage-numbers}
-cv <- function(m, ph, int) cov$coverage[cov$model == m & cov$phase == ph & cov$interval == int]
+cv <- function(m, ph, int) cov$coverage[cov$model == m & cov$month == ph & cov$interval == int]
 ```
 
-Coverage tells the same story from the calibration side. All models are **under-dispersed around the peak**: 95% intervals cover only `r prange(sapply(short(TOP), cv, ph = "peak week", int = "95% interval"))` of peak-week observations (WISAR6 alone `r percent(cv(short(WISAR), "peak week", "95% interval"), 1)`), and 50% intervals `r prange(sapply(short(TOP), cv, ph = "peak week", int = "50% interval"))`. Before the peak coverage is also below nominal; after the peak it is close to nominal for the 95% intervals. nihflu has the best coverage in every phase, and is the only model near nominal before the peak (`r percent(cv("gbqr_5src_nihflu_otid10", phase_levels[1], "95% interval"), 1)` for 95% intervals more than four weeks before the peak).
+Coverage tells the same story from the calibration side. In December the three models other than nihflu are **under-dispersed**: their 95% intervals cover only `r prange(sapply(others, cv, ph = "Dec", int = "95% interval"))` of observations (nihflu `r percent(cv(nih, "Dec", "95% interval"), 1)`, WISAR6 alone `r percent(cv(short(WISAR), "Dec", "95% interval"), 1)`), and January and February are not much better (`r prange(c(sapply(others, cv, ph = "Jan", int = "95% interval"), sapply(others, cv, ph = "Feb", int = "95% interval")))`). From March to June 95% coverage is close to nominal (`r prange(unlist(lapply(c("Mar", "Apr", "May", "Jun"), function(mo) sapply(short(TOP), cv, ph = mo, int = "95% interval"))))`), and in October and November too. The 50% intervals cover less than half of the observations for almost every model and month.
 
-So the costly errors are **under-prediction with intervals that are too narrow, as the season rises and peaks**, which is exactly when an under-reported latest week (previous section) does the most damage.
+So the costly errors are **under-prediction with intervals that are too narrow, from December to February**, the months when an under-reported latest week (previous section) does the most damage.
 
 ```{r decomp-wisar}
 #| fig-height: 5
 dw <- purrr::pmap_dfr(PAIRS, function(component, ensemble) {
   sc <- scores |> filter(model_id %in% c(component, ensemble)) |>
-    left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase),
+    left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, month),
               by = c("location", "reference_date", "horizon")) |>
-    filter(!is.na(phase)) |>
-    group_by(model_id, scale, phase) |>
+    filter(!is.na(month)) |>
+    group_by(model_id, scale, month) |>
     summarise(across(c(dispersion, overprediction, underprediction), mean), .groups = "drop")
   inner_join(sc |> filter(model_id == ensemble) |> select(-model_id),
              sc |> filter(model_id == component) |> select(-model_id),
-             by = c("scale", "phase"), suffix = c("_e", "_c")) |>
-    transmute(component = short(component), scale, phase,
+             by = c("scale", "month"), suffix = c("_e", "_c")) |>
+    transmute(component = short(component), scale, month,
               dispersion = dispersion_e - dispersion_c, overprediction = overprediction_e - overprediction_c,
               underprediction = underprediction_e - underprediction_c)
 }) |>
   pivot_longer(all_of(comp_levels), names_to = "part") |>
   mutate(part = factor(part, levels = comp_levels))
-ggplot(dw |> filter(scale == "log_shift"), aes(phase, value, fill = part)) +
+ggplot(dw |> filter(scale == "log_shift"), aes(month, value, fill = part)) +
   geom_hline(yintercept = 0, color = "grey50") + geom_col(width = 0.75) +
   facet_wrap(~component, nrow = 1) + scale_fill_manual(NULL, values = comp_colors) +
   labs(title = "What adding WISAR changes: log-scale WIS components, ensemble minus GBQR component",
@@ -530,10 +535,10 @@ ggplot(dw |> filter(scale == "log_shift"), aes(phase, value, fill = part)) +
 
 ```{r decomp-wisar-numbers}
 dwl <- dw |> filter(scale == "log_shift")
-dv <- function(ph, part) dwl$value[dwl$phase == ph & dwl$part == part]
+dv <- function(ph, part) dwl$value[dwl$month == ph & dwl$part == part]
 ```
 
-This is where the WISAR effects come from. At the peak, adding WISAR increases underprediction (by `r prange(dv("peak week", "underprediction"), function(x) round(x, 3))` in mean log-scale WIS) with almost no offsetting change in the other parts; more than four weeks after the peak it reduces overprediction (by `r prange(-dv(phase_levels[5], "overprediction"), function(x) round(x, 3))`) at a small cost in dispersion. Early in the season it trades less underprediction for more overprediction for the three models without scenario trajectories, and simply adds underprediction for nihflu.
+This is where the WISAR effects come from. From December to February, adding WISAR increases underprediction (by up to `r round(max(unlist(lapply(c("Dec", "Jan", "Feb"), dv, part = "underprediction"))), 3)` in mean log-scale WIS, most for nihflu) with little offsetting change in the other parts. From March to May it reduces overprediction (by `r prange(-unlist(lapply(c("Mar", "Apr", "May"), dv, part = "overprediction")), function(x) round(x, 3))`) at a small cost in dispersion. In October and November it adds overprediction to the two spatial models, which are low then, while reducing their underprediction.
 
 ## 6. Does adding WISAR help?
 
@@ -581,14 +586,14 @@ WISAR6 alone has relative WIS `r round(wisar_vs$rel_wis[wisar_vs$model == short(
 
 ```{r wisar-when}
 #| fig-height: 6
-pw_phase <- pw_log |> left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, phase, wk_from_peak),
+pw_month <- pw_log |> left_join(fc |> filter(model_id == TOP[1]) |> distinct(location, reference_date, horizon, month),
                                 by = c("location", "reference_date", "horizon"))
-w1 <- pw_phase |> filter(!is.na(phase)) |> group_by(component, phase) |>
+w1 <- pw_month |> filter(!is.na(month)) |> group_by(component, month) |>
   summarise(ratio = mean(wis_e) / mean(wis_c), .groups = "drop") |>
-  ggplot(aes(phase, ratio, color = component, group = component)) +
+  ggplot(aes(month, ratio, color = component, group = component)) +
   geom_hline(yintercept = 1, color = "grey50") + geom_line() + geom_point(size = 2) +
   scale_color_manual(NULL, values = TOP_COLORS) +
-  labs(title = "By epidemic phase (target week relative to the observed peak)", x = NULL, y = "log-WIS ratio, ensemble / GBQR") +
+  labs(title = "By month of the target week", x = NULL, y = "log-WIS ratio, ensemble / GBQR") +
   theme(axis.text.x = element_text(angle = 20, hjust = 1))
 w2 <- pw_log |> group_by(component, horizon) |> summarise(ratio = mean(wis_e) / mean(wis_c), .groups = "drop") |>
   ggplot(aes(horizon, ratio, color = component)) + geom_hline(yintercept = 1, color = "grey50") +
@@ -610,12 +615,19 @@ pw_log |> group_by(component, reference_date, season) |>
 ```
 
 ```{r wisar-when-numbers}
-ph <- pw_phase |> filter(!is.na(phase)) |> group_by(component, phase) |> summarise(r = mean(wis_e) / mean(wis_c), .groups = "drop")
+ph <- pw_month |> filter(!is.na(month)) |> group_by(component, month) |> summarise(r = mean(wis_e) / mean(wis_c), .groups = "drop")
 tl <- pw_log |> group_by(reference_date, season) |> summarise(d = mean(wis_e - wis_c), .groups = "drop")
 tls <- tl |> group_by(season) |> summarise(weeks = n(), helps = sum(d < 0), worst = reference_date[which.max(d)])
+phw <- ph |> group_by(month) |> summarise(lo = min(r), hi = max(r))
+worse <- phw$month[phw$lo > 1]; better <- phw$month[phw$hi < 1]
+phn <- pw_nat |> mutate(month = factor(month.abb[as.integer(format(target_end_date, "%m"))], levels = month_levels)) |>
+  group_by(component, month) |> summarise(r = mean(wis_e) / mean(wis_c), .groups = "drop") |>
+  group_by(month) |> summarise(lo = min(r), hi = max(r))
+worse_n <- phn$month[phn$lo > 1]; better_n <- phn$month[phn$hi < 1]
+mlist2 <- function(x) paste(as.character(x), collapse = ", ")
 ```
 
-The timing pattern is the clearest result. **Adding WISAR hurts around the peak and helps far from it.** In the peak week the ensembles' log-WIS is `r percent(min(ph$r[ph$phase == "peak week"]) - 1, 1)` to `r percent(max(ph$r[ph$phase == "peak week"]) - 1, 1)` worse than their GBQR components, and in the weeks just before and after the peak a few percent worse. More than four weeks after the peak it helps all four models (ratios `r round(min(ph$r[ph$phase == phase_levels[5]]), 3)`–`r round(max(ph$r[ph$phase == phase_levels[5]]), 3)`), and early in the season it helps the three models without scenario trajectories slightly. The horizon makes little difference. Week by week, it helped in `r tls$helps[1]` of `r tls$weeks[1]` weeks in 2023/24, `r tls$helps[2]` of `r tls$weeks[2]` in 2024/25 and `r tls$helps[3]` of `r tls$weeks[3]` in 2025/26; the worst weeks were forecast dates close to the national peaks (`r paste(format(tls$worst, "%b %d %Y"), collapse = ", ")`).
+The month pattern is the clearest result. **On log-scale WIS, adding WISAR makes all four GBQR models worse in `r mlist2(worse)`** (ratios `r prange(c(phw$lo[phw$month %in% worse], phw$hi[phw$month %in% worse]), function(x) round(x, 3))`) **and all four better in `r mlist2(better)`** (`r prange(c(phw$lo[phw$month %in% better], phw$hi[phw$month %in% better]), function(x) round(x, 3))`). On natural-scale WIS it makes all four worse in `r mlist2(worse_n)` and better in `r mlist2(better_n)`. October and June rest on few forecasts (`r comma(sum(disagree$month == "Oct"))` and `r comma(sum(disagree$month == "Jun"))` state forecasts, against `r comma(min(table(disagree$month)[c("Dec", "Jan", "Feb", "Mar")]))`–`r comma(max(table(disagree$month)[c("Dec", "Jan", "Feb", "Mar")]))` in each winter month), so their ratios are less certain. The horizon makes little difference. Week by week, it helped in `r tls$helps[1]` of `r tls$weeks[1]` weeks in 2023/24, `r tls$helps[2]` of `r tls$weeks[2]` in 2024/25 and `r tls$helps[3]` of `r tls$weeks[3]` in 2025/26; the worst weeks were `r paste(format(tls$worst, "%b %d %Y"), collapse = ", ")`.
 
 ### Where does it help?
 
@@ -636,26 +648,26 @@ ggplot(loc_ratio, aes(ratio, factor(location_name, levels = loc_order2), color =
 lr <- loc_ratio |> group_by(location_name) |> summarise(r = mean(ratio), all_better = all(ratio < 1), all_worse = all(ratio > 1)) |> arrange(r)
 ```
 
-Adding WISAR made all four GBQR models better in `r sum(lr$all_better)` states and all four worse in `r sum(lr$all_worse)` (of `r nrow(lr)`). The states where it helps most are mostly in the west (`r paste(head(lr$location_name[lr$all_better], 6), collapse = ", ")`); where it hurts most they are mostly in the east (`r paste(rev(tail(lr$location_name[lr$all_worse], 6)), collapse = ", ")`).
+Adding WISAR made all four GBQR models better in `r sum(lr$all_better)` states and all four worse in `r sum(lr$all_worse)` (of `r nrow(lr)`). The states where it helps most include several in the west (`r paste(head(lr$location_name[lr$all_better], 6), collapse = ", ")`); those where it hurts most are mainly in the Northeast and Midwest (`r paste(rev(tail(lr$location_name[lr$all_worse], 6)), collapse = ", ")`).
 
 ### How WISAR changes the forecasts
 
-Adding WISAR moves the ensemble's median and interval toward WISAR6's. The direction of that shift, relative to the GBQR component, by phase:
+Adding WISAR moves the ensemble's median and interval toward WISAR6's. The direction of that shift, relative to the GBQR component, by month of the target week:
 
 ```{r wisar-shift}
 #| fig-height: 4
-shift <- fc |> filter(level == "state", !is.na(phase), model_id %in% c(PAIRS$component, PAIRS$ensemble)) |>
-  select(model_id, location, reference_date, horizon, phase, q0.5, q0.025, q0.975)
+shift <- fc |> filter(level == "state", !is.na(month), model_id %in% c(PAIRS$component, PAIRS$ensemble)) |>
+  select(model_id, location, reference_date, horizon, month, q0.5, q0.025, q0.975)
 shift_tab <- purrr::pmap_dfr(PAIRS, function(component, ensemble) {
   inner_join(shift |> filter(model_id == component), shift |> filter(model_id == ensemble),
-             by = c("location", "reference_date", "horizon", "phase"), suffix = c("_c", "_e")) |>
-    transmute(component = short(component), phase,
+             by = c("location", "reference_date", "horizon", "month"), suffix = c("_c", "_e")) |>
+    transmute(component = short(component), month,
               med = log1p(q0.5_e) - log1p(q0.5_c),
               width = log(q0.975_e - q0.025_e + 1) - log(q0.975_c - q0.025_c + 1))
 })
-shift_tab |> group_by(component, phase) |> summarise(median = mean(med), `95% width` = mean(width), .groups = "drop") |>
+shift_tab |> group_by(component, month) |> summarise(median = mean(med), `95% width` = mean(width), .groups = "drop") |>
   pivot_longer(c(median, `95% width`)) |>
-  ggplot(aes(phase, value, color = component, group = component)) +
+  ggplot(aes(month, value, color = component, group = component)) +
   geom_hline(yintercept = 0, color = "grey50") + geom_line() + geom_point(size = 2) +
   facet_wrap(~name) + scale_color_manual(NULL, values = TOP_COLORS) +
   scale_y_continuous(labels = function(x) percent(exp(x) - 1, 1)) +
@@ -664,10 +676,10 @@ shift_tab |> group_by(component, phase) |> summarise(median = mean(med), `95% wi
 ```
 
 ```{r wisar-shift-numbers}
-sh <- shift_tab |> group_by(component, phase) |> summarise(med = exp(mean(med)) - 1, width = exp(mean(width)) - 1, .groups = "drop")
+sh <- shift_tab |> group_by(component, month) |> summarise(med = exp(mean(med)) - 1, width = exp(mean(width)) - 1, .groups = "drop")
 ```
 
-This explains the timing pattern. At the peak, WISAR pulls the median down by `r percent(-max(sh$med[sh$phase == "peak week"]), 1)`–`r percent(-min(sh$med[sh$phase == "peak week"]), 1)`, so the ensembles undershoot peaks more than GBQR alone. Long after the peak it widens the 95% interval by `r percent(min(sh$width[sh$phase == phase_levels[5]]), 1)`–`r percent(max(sh$width[sh$phase == phase_levels[5]]), 1)` and lowers the median slightly, which suits the slow decline and the low off-season counts. Early in the season it raises the medians and widens the intervals of the two spatial models, offsetting their tendency to be low and narrow then.
+This explains the month pattern. From December to March WISAR pulls the median down (by `r prange(-sh$med[sh$month %in% c("Dec", "Jan", "Feb", "Mar")])` on average), so the ensembles under-predict rises more than GBQR alone. From April to June it widens the 95% interval by `r prange(sh$width[sh$month %in% c("Apr", "May", "Jun")])`, which suits the slow decline and the low counts. In October and November it raises the medians and widens the intervals of the two spatial models (medians `r prange(sh$med[sh$month %in% c("Oct", "Nov") & grepl("spatial", sh$component)])` higher, intervals `r prange(sh$width[sh$month %in% c("Oct", "Nov") & grepl("spatial", sh$component)])` wider), offsetting their tendency to be low and narrow then.
 
 ## Summary
 
@@ -679,5 +691,5 @@ ov <- overall |> filter(season == "all")
 - **The top models are close on average, but their forecasts are not interchangeable.** Medians typically differ by about ±`r round(100 * median(sp))`%, but by more than 25% in `r percent(mean(disagree$range_ratio > 1.25), 1)` of forecasts, most often early in the season and at longer horizons.
 - **The differences are systematic.** `gbqr_5src_nihflu_otid10` (trained with scenario trajectories) is consistently wider and better calibrated; the spatial models are low and narrow early in the season.
 - **Score gaps come from a minority of forecasts.** The 10% of forecasts where two top models disagree most account for `r percent(min(top10$share), 1)`–`r percent(max(top10$share), 1)` of their total log-WIS difference. nihflu's lead on WIS rests on a few large wins in unusual situations, such as Alabama's reporting artifact.
-- **The costly errors are under-prediction with intervals that are too narrow, as the season rises and peaks** (peak-week 95% coverage `r prange(sapply(short(TOP), cv, ph = "peak week", int = "95% interval"))`); after the peak the error turns to over-prediction. Several of the biggest disagreements come from an under-reported latest week, which the spatial models follow most closely.
-- **Adding WISAR does not help overall** (WIS `r percent(min(ow$ratio[ow$metric == "WIS"]) - 1, 1)` to `r percent(max(ow$ratio[ow$metric == "WIS"]) - 1, 1)` worse; log-WIS about even). It helps far from the peak, in 2024/25, and in western states, and hurts around the peak, where it pulls forecasts down. A combination that gives WISAR weight only away from the peak could keep the gains without the losses.
+- **The costly errors are under-prediction with intervals that are too narrow from December to February** (December 95% coverage `r prange(sapply(others, cv, ph = "Dec", int = "95% interval"))` for the three models other than nihflu); from March on the error turns to over-prediction. Several of the biggest disagreements come from an under-reported latest week, which the spatial models follow most closely.
+- **Adding WISAR does not help overall** (WIS `r percent(min(ow$ratio[ow$metric == "WIS"]) - 1, 1)` to `r percent(max(ow$ratio[ow$metric == "WIS"]) - 1, 1)` worse; log-WIS ratios `r round(min(ow$ratio[ow$metric == "log-WIS"]), 3)`–`r round(max(ow$ratio[ow$metric == "log-WIS"]), 3)`), but by month the pattern is clear: on log-scale WIS it hurts all four GBQR models in `r mlist2(worse)` and helps all four in `r mlist2(better)`. It also helps more in some states, several of them western, than in others. Weighting WISAR by month, with little weight from December to February (and in October) and more from March on, could keep the gains without the losses.
