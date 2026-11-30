@@ -6,9 +6,9 @@ set -euo pipefail
 
 # output_model_id  gbqr_component  ar_component  [us_gbqr_component]
 pairs=(
-  "UMass-gbqr_3src_spatial_xm1  UMass-gbqr_3src_spatial  UMass-AR6_fP_tP_cal_xm1_slsp_shared  UMass-gbqr_3src"
-  "UMass-gbqr_4src_xm1          UMass-gbqr_4src          UMass-AR6_fP_tP_cal_xm1_slsp_shared"
-  "UMass-gbqr_4src_xm1_nssp     UMass-gbqr_4src_nssp     UMass-AR6_fP_tP_cal_xm1_slsp_nssp"
+  "UMass-gbqr_3src_spatial_ar6xm1  UMass-gbqr_3src_spatial  UMass-AR6_fP_tP_cal_xm1_slsp_shared  UMass-gbqr_3src"
+  "UMass-gbqr_4src_ar6xm1          UMass-gbqr_4src          UMass-AR6_fP_tP_cal_xm1_slsp_shared"
+  "UMass-gbqr_4src_ar6xm1_nssp     UMass-gbqr_4src_nssp     UMass-AR6_fP_tP_cal_xm1_slsp_nssp"
 )
 
 for p in "${pairs[@]}"; do

@@ -1,7 +1,7 @@
 team_name: "UMass-Amherst"
 team_abbr: "UMass"
 model_name: "Ensemble of spatial GBQR (NHSN, ILINet, FluSurv-NET) and AR6 with holiday effects and level-dependent sd"
-model_abbr: "gbqr_3src_spatial_xm1"
+model_abbr: "gbqr_3src_spatial_ar6xm1"
 model_version: "0.1"
 model_contributors: [
   {

@@ -7,18 +7,18 @@ files in `model-output/`. No model fitting happens here.
 
 | Ensemble | Target | GBQR component | AR component | Reference dates |
 |---|---|---|---|---|
-| UMass-gbqr_3src_spatial_xm1 | wk inc flu hosp | UMass-gbqr_3src_spatial (US: UMass-gbqr_3src) | UMass-AR6_fP_tP_cal_xm1_slsp_shared | 2023/24 – 2025/26 |
-| UMass-gbqr_4src_xm1 | wk inc flu hosp | UMass-gbqr_4src | UMass-AR6_fP_tP_cal_xm1_slsp_shared | 2023/24 – 2025/26 |
-| UMass-gbqr_4src_xm1_nssp | wk inc flu prop ed visits | UMass-gbqr_4src_nssp | UMass-AR6_fP_tP_cal_xm1_slsp_nssp | 2025/26 |
+| UMass-gbqr_3src_spatial_ar6xm1 | wk inc flu hosp | UMass-gbqr_3src_spatial (US: UMass-gbqr_3src) | UMass-AR6_fP_tP_cal_xm1_slsp_shared | 2023/24 – 2025/26 |
+| UMass-gbqr_4src_ar6xm1 | wk inc flu hosp | UMass-gbqr_4src | UMass-AR6_fP_tP_cal_xm1_slsp_shared | 2023/24 – 2025/26 |
+| UMass-gbqr_4src_ar6xm1_nssp | wk inc flu prop ed visits | UMass-gbqr_4src_nssp | UMass-AR6_fP_tP_cal_xm1_slsp_nssp | 2025/26 |
 
 There are two candidate submissions, A and B. They use different hospitalization ensembles:
 
-- **A**: `gbqr_3src_spatial_xm1`, the current submission (`UMass-gbqr_3src_spatial_wisar`) with the AR model in place
+- **A**: `gbqr_3src_spatial_ar6xm1`, the current submission (`UMass-gbqr_3src_spatial_wisar`) with the AR model in place
   of WISAR6.
-- **B**: `gbqr_4src_xm1`, using the same non-spatial GBQR for all locations, the hospitalization version of the
+- **B**: `gbqr_4src_ar6xm1`, using the same non-spatial GBQR for all locations, the hospitalization version of the
   ED-visit ensemble.
 
-Both use the same ED-visit ensemble, `gbqr_4src_xm1_nssp`, which adds the AR model to `gbqr_4src_nssp`, the current
+Both use the same ED-visit ensemble, `gbqr_4src_ar6xm1_nssp`, which adds the AR model to `gbqr_4src_nssp`, the current
 submission's ED-visit model. So both candidates change the ED-visit forecasts too. A submission file would row-bind
 the two targets.
 
