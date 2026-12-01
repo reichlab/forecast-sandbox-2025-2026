@@ -31,7 +31,7 @@ methods: "Equally weighted quantile average of UMass-gbqr_4src_nssp and UMass-AR
 data_inputs: "Weekly percentage of emergency department visits with a diagnosis of influenza, from NSSP; NHSN; ILINet; FluSurv-NET."
 methods_long: "
   Equally weighted quantile average (hubEnsembles::simple_ensemble) of UMass-gbqr_4src_nssp and UMass-AR6_fP_tP_cal_xm1_slsp_nssp, for the target wk inc flu prop ed visits. 2025/26 only, without the Thanksgiving, Christmas and New Year's reference dates.
-  Built from the component model-output files by src/gbqr_xm1_ensembles (with src/gbqr_ar_ensembles/ensemble_pair.R).
+  Built from the component model-output files by src/gbqr_ar6xm1_ensembles (with src/gbqr_ar_ensembles/ensemble_pair.R).
   "
 ensemble_of_models: true
 ensemble_of_hub_models: true

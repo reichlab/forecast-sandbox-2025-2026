@@ -31,7 +31,7 @@ methods: "Equally weighted quantile average of UMass-gbqr_3src_spatial (UMass-gb
 data_inputs: "Weekly incident flu hospitalizations from NHSN; ILINet; FluSurv-NET."
 methods_long: "
   Equally weighted quantile average (hubEnsembles::simple_ensemble) of UMass-gbqr_3src_spatial (state level; UMass-gbqr_3src for the US forecast, since the spatial features are state-level only) and UMass-AR6_fP_tP_cal_xm1_slsp_shared. The same as UMass-gbqr_3src_spatial_wisar with the AR model in place of WISAR6.
-  Built from the component model-output files by src/gbqr_xm1_ensembles (with src/gbqr_ar_ensembles/ensemble_pair.R).
+  Built from the component model-output files by src/gbqr_ar6xm1_ensembles (with src/gbqr_ar_ensembles/ensemble_pair.R).
   "
 ensemble_of_models: true
 ensemble_of_hub_models: true
