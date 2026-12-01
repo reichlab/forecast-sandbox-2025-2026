@@ -1,0 +1,37 @@
+team_name: "UMass-Amherst"
+team_abbr: "UMass"
+model_name: "Ensemble of GBQR and AR6 with holiday effects and level-dependent sd, fit to NSSP"
+model_abbr: "gbqr_4src_ar6xm1_nssp"
+model_version: "0.1"
+model_contributors: [
+  {
+    "name": "Thomas Robacker",
+    "affiliation": "UMass Amherst",
+    "email": "trobacker@umass.edu"
+  },
+  {
+    "name": "Li Shandross",
+    "affiliation": "UMass Amherst",
+    "email": "lshandross@umass.edu"
+  },
+  {
+    "name": "Evan Ray",
+    "affiliation": "UMass Amherst",
+    "email": "elray@umass.edu"
+  },
+  {
+    "name": "Nick Reich",
+    "affiliation": "UMass Amherst",
+    "email": "nick@umass.edu"
+  }
+]
+license: "CC-BY-4.0"
+designated_model: true
+methods: "Equally weighted quantile average of UMass-gbqr_4src_nssp and UMass-AR6_fP_tP_cal_xm1_slsp_nssp."
+data_inputs: "Weekly percentage of emergency department visits with a diagnosis of influenza, from NSSP; NHSN; ILINet; FluSurv-NET."
+methods_long: "
+  Equally weighted quantile average (hubEnsembles::simple_ensemble) of UMass-gbqr_4src_nssp and UMass-AR6_fP_tP_cal_xm1_slsp_nssp, for the target wk inc flu prop ed visits. 2025/26 only, without the Thanksgiving, Christmas and New Year's reference dates.
+  Built from the component model-output files by src/gbqr_ar6xm1_ensembles (with src/gbqr_ar_ensembles/ensemble_pair.R).
+  "
+ensemble_of_models: true
+ensemble_of_hub_models: true

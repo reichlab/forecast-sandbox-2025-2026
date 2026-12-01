@@ -16,21 +16,30 @@ from idmodels.sarix import SARIXFourierModel
 # AR6_fourierP_thetaP_cal_xm1 (src/AR6_pooled_holiday, variant fp_xm1) with an innovation sd that depends on the
 # previous week's level, and in one variant t innovations. Everything else is as in fp_xm1: Fourier seasonality (K = 2,
 # shared across locations) and holiday effects for the week before Christmas week and the Christmas and New Year's
-# weeks, shared across locations
+# weeks, shared across locations. Variant slsp_none drops the holiday effects (as fp_none in src/AR6_pooled_holiday
+# does). Variants slsp_nssp and slsp_none_nssp are slsp_shared and slsp_none fit to NSSP (% of ED visits for flu; target
+# wk inc flu prop ed visits) instead of NHSN
 HOLIDAYS_XM1 = ["christmas-1", "christmas", "new_year"]
 CALENDAR_EFFECT_SD_PRIOR_SCALE = 0.25
 CALENDAR_EFFECT_MU_PRIOR_SCALE = 0.5
 FOURIER_K = 2
 FOURIER_POOLING = PoolingStrategy.SHARED
 
-# variant -> (model_name, sigma_level_pooling, innovation_df_pooling). Each location's innovation sd at week t is
-# sigma * softplus(a + coef * x) / softplus(a), where x = y[t-1] - the location's mean of y, y = inc_trans_cs, coef has
-# sarix's data-based default prior and a is a learned offset (see sarix's SARIX docs). Innovations are normal if
-# innovation_df_pooling is None, and otherwise Student's t (standardized so that sigma is the sd), with the degrees of
-# freedom pooled as given
+# variant -> (model_name, main_source, calendar_holidays, calendar_pooling, sigma_level_pooling,
+# innovation_df_pooling). Each location's innovation sd at week t is sigma * softplus(a + coef * x) / softplus(a), where
+# x = y[t-1] - the location's mean of y, y = inc_trans_cs, coef has sarix's data-based default prior and a is a learned
+# offset (see sarix's SARIX docs). Innovations are normal if innovation_df_pooling is None, and otherwise Student's t
+# (standardized so that sigma is the sd), with the degrees of freedom pooled as given. The hub caps model_abbr at 30
+# characters, so the NSSP model names drop "_shared"
 VARIANTS = {
-    "slsp_shared": ("AR6_fP_tP_cal_xm1_slsp_shared", PoolingStrategy.SHARED, None),
-    "slsp_tdf_shared": ("AR6_fP_tP_cal_xm1_slsp_tdf", PoolingStrategy.SHARED, PoolingStrategy.SHARED),
+    "slsp_shared": ("AR6_fP_tP_cal_xm1_slsp_shared", SourceType.NHSN, HOLIDAYS_XM1, PoolingStrategy.SHARED,
+                    PoolingStrategy.SHARED, None),
+    "slsp_tdf_shared": ("AR6_fP_tP_cal_xm1_slsp_tdf", SourceType.NHSN, HOLIDAYS_XM1, PoolingStrategy.SHARED,
+                        PoolingStrategy.SHARED, PoolingStrategy.SHARED),
+    "slsp_none": ("AR6_fP_tP_cal_none_slsp_shared", SourceType.NHSN, [], None, PoolingStrategy.SHARED, None),
+    "slsp_nssp": ("AR6_fP_tP_cal_xm1_slsp_nssp", SourceType.NSSP, HOLIDAYS_XM1, PoolingStrategy.SHARED,
+                  PoolingStrategy.SHARED, None),
+    "slsp_none_nssp": ("AR6_fP_tP_cal_none_slsp_nssp", SourceType.NSSP, [], None, PoolingStrategy.SHARED, None),
 }
 
 # last reference date main() will run: 2023/24 to 2025/26 (LAST_VISIBLE_WEEK in sarix-flu-dev's holdout.py is
@@ -47,10 +56,11 @@ def build_configs(variant: str, reference_date: datetime.date, short_run: bool =
     """Model and run configs for one variant and reference date."""
     if reference_date.weekday() != 5:
         raise ValueError(f"reference_date must be a Saturday, got {reference_date} ({reference_date:%A})")
-    model_name, sigma_level_pooling, innovation_df_pooling = VARIANTS[variant]
+    (model_name, main_source, calendar_holidays, calendar_pooling, sigma_level_pooling,
+     innovation_df_pooling) = VARIANTS[variant]
     model_config = SARIXFourierModelConfig(
         model_name=model_name,
-        main_source=SourceType.NHSN,
+        main_source=main_source,
         fit_locations_separately=False,
         power_transform=PowerTransform.FOURTH_ROOT,
         p=6,
@@ -66,8 +76,8 @@ def build_configs(variant: str, reference_date: datetime.date, short_run: bool =
         num_chains=1,
         fourier_K=FOURIER_K,
         fourier_pooling=FOURIER_POOLING,
-        calendar_holidays=HOLIDAYS_XM1,
-        calendar_pooling=PoolingStrategy.SHARED,
+        calendar_holidays=calendar_holidays,
+        calendar_pooling=calendar_pooling,
         calendar_effect_sd_prior_scale=CALENDAR_EFFECT_SD_PRIOR_SCALE,
         calendar_effect_mu_prior_scale=CALENDAR_EFFECT_MU_PRIOR_SCALE,
         sigma_level=True,
@@ -102,13 +112,13 @@ def build_configs(variant: str, reference_date: datetime.date, short_run: bool =
 
 @click.command()
 @click.option("--variant", type=click.Choice(list(VARIANTS)), required=True,
-              help="Model variant: slsp_shared or slsp_tdf_shared (see VARIANTS)")
+              help="Model variant: slsp_shared, slsp_tdf_shared, slsp_none, slsp_nssp or slsp_none_nssp (see VARIANTS)")
 @click.option("--today_date", type=click.DateTime(["%Y-%m-%d"]), required=True,
               help="Date to use as effective model run date (YYYY-MM-DD)")
 @click.option("--short_run", is_flag=True, help="Run with reduced parameters for faster testing")
 def main(variant: str, today_date: datetime.datetime, short_run: bool = False):
-    """Generate flu hospitalization forecasts from AR(6) SARIX models with Fourier seasonality, holiday effects and a
-    level-dependent innovation sd."""
+    """Generate flu hospitalization (NHSN) or ED-visit (NSSP) forecasts from AR(6) SARIX models with Fourier
+    seasonality, holiday effects (except in the none variants) and a level-dependent innovation sd."""
     reference_date = today_date.date() + relativedelta.relativedelta(weekday=5)
     if reference_date > LAST_REFERENCE_DATE:
         raise click.BadParameter(f"reference date {reference_date} is after {LAST_REFERENCE_DATE}, in the held-out "
