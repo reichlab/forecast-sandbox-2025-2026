@@ -13,14 +13,13 @@ from idmodels.config import (
 )
 from idmodels.sarix import SARIXFourierModel
 
-# Production copy of src/AR6_fourierP_holiday_sl/main.py, with only the two variants this pipeline uses, no holdout
-# guard on the reference date (that directory's LAST_REFERENCE_DATE), and output written to ../intermediate-output.
+# Production copy of src/AR6_fourierP_holiday_sl/main.py, with only the variant this pipeline uses (slsp_shared), no
+# holdout guard on the reference date (that directory's LAST_REFERENCE_DATE), and output written to
+# ../intermediate-output.
 #
 # AR6_fourierP_thetaP_cal_xm1 (src/AR6_pooled_holiday, variant fp_xm1) with an innovation sd that depends on the
 # previous week's level. Everything else is as in fp_xm1: Fourier seasonality (K = 2, shared across locations) and
 # holiday effects for the week before Christmas week and the Christmas and New Year's weeks, shared across locations.
-# Variant slsp_nssp is slsp_shared fit to NSSP (% of ED visits for flu; target wk inc flu prop ed visits) instead of
-# NHSN
 HOLIDAYS_XM1 = ["christmas-1", "christmas", "new_year"]
 CALENDAR_EFFECT_SD_PRIOR_SCALE = 0.25
 CALENDAR_EFFECT_MU_PRIOR_SCALE = 0.5
@@ -30,13 +29,11 @@ FOURIER_POOLING = PoolingStrategy.SHARED
 # variant -> (model_name, main_source, calendar_holidays, calendar_pooling, sigma_level_pooling,
 # innovation_df_pooling). Each location's innovation sd at week t is sigma * softplus(a + coef * x) / softplus(a), where
 # x = y[t-1] - the location's mean of y, y = inc_trans_cs, coef has sarix's data-based default prior and a is a learned
-# offset (see sarix's SARIX docs). Innovations are normal. The hub caps model_abbr at 30 characters, so the NSSP model
-# name drops "_shared"
+# offset (see sarix's SARIX docs). Innovations are normal. The NSSP variant (slsp_nssp) is left out: its upper
+# quantiles go far above the hub's cap of 0.25 on wk inc flu prop ed visits (see README.md)
 VARIANTS = {
     "slsp_shared": ("AR6_fP_tP_cal_xm1_slsp_shared", SourceType.NHSN, HOLIDAYS_XM1, PoolingStrategy.SHARED,
                     PoolingStrategy.SHARED, None),
-    "slsp_nssp": ("AR6_fP_tP_cal_xm1_slsp_nssp", SourceType.NSSP, HOLIDAYS_XM1, PoolingStrategy.SHARED,
-                  PoolingStrategy.SHARED, None),
 }
 
 OUTPUT_ROOT = Path(__file__).resolve().parents[1] / "intermediate-output" / "model-output"
@@ -106,13 +103,13 @@ def build_configs(variant: str, reference_date: datetime.date, short_run: bool =
 
 
 @click.command()
-@click.option("--variant", type=click.Choice(list(VARIANTS)), required=True,
-              help="Model variant: slsp_shared (NHSN) or slsp_nssp (NSSP) (see VARIANTS)")
+@click.option("--variant", type=click.Choice(list(VARIANTS)), default="slsp_shared", show_default=True,
+              help="Model variant (see VARIANTS)")
 @click.option("--today_date", type=click.DateTime(["%Y-%m-%d"]), required=True,
               help="Date to use as effective model run date (YYYY-MM-DD)")
 @click.option("--short_run", is_flag=True, help="Run with reduced parameters for faster testing")
 def main(variant: str, today_date: datetime.datetime, short_run: bool = False):
-    """Generate flu hospitalization (NHSN) or ED-visit (NSSP) forecasts from AR(6) SARIX models with Fourier
+    """Generate flu hospitalization (NHSN) forecasts from AR(6) SARIX models with Fourier
     seasonality, holiday effects and a level-dependent innovation sd."""
     reference_date = today_date.date() + relativedelta.relativedelta(weekday=5)
 

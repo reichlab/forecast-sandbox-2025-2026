@@ -52,38 +52,27 @@ hosp_ens <- hosp_dat |>
   dplyr::select(-model_id)
 write_output(hosp_ens, "UMass-gbqr_3src_spatial_ar6xm1")
 
-# --- wk inc flu prop ed visits: gbqr_4src_nssp + AR (NSSP) ---
-ed_models <- c("UMass-gbqr_4src_nssp", "UMass-AR6_fP_tP_cal_xm1_slsp_nssp")
-ed_dat <- collect_models(ed_models)
+# --- wk inc flu prop ed visits: gbqr_4src_nssp alone ---
+# gbqr_4src_nssp is an independent model (not ensembled; the AR model's NSSP
+# version goes far above the hub's 0.25 cap on this target, see README.md).
+# When it has run for this reference date, row-bind its forecast onto the hosp
+# ensemble into one combined submission file; otherwise publish the hosp
+# ensemble alone under the combined name.
+nssp_dat <- collect_models("UMass-gbqr_4src_nssp")
 
 # gbqr_4src_nssp can produce NA for a location it has no current data for
 # (e.g. a state with a live NSSP reporting gap); a submission file should
 # simply omit that location rather than include null values.
-na_locations <- sort(unique(ed_dat$location[is.na(ed_dat$value)]))
+na_locations <- sort(unique(nssp_dat$location[is.na(nssp_dat$value)]))
 if (length(na_locations) > 0) {
   message(ref_date, ": dropping ED-visit location(s) with NA values: ", paste(na_locations, collapse = ", "))
-  ed_dat <- ed_dat |> filter(!location %in% na_locations)
+  nssp_dat <- nssp_dat |> filter(!location %in% na_locations)
 }
 
-# Unlike hosp, a location missing from one ED-visit component is dropped
-# rather than stopping the run: NSSP coverage changes week to week, and the
-# hosp forecasts should still be submitted.
-ed_locations <- ed_dat |> distinct(location, model_id) |> count(location)
-one_model <- sort(ed_locations$location[ed_locations$n != 2])
-if (length(one_model) > 0) {
-  message(ref_date, ": dropping ED-visit location(s) without both components: ", paste(one_model, collapse = ", "))
-  ed_dat <- ed_dat |> filter(!location %in% one_model)
-}
-
-if (nrow(ed_dat) > 0) {
-  ed_ens <- ed_dat |>
-    simple_ensemble(model_id = "UMass-gbqr_4src_ar6xm1_nssp") |>
-    dplyr::select(-model_id)
-  write_output(ed_ens, "UMass-gbqr_4src_ar6xm1_nssp")
-  combined <- bind_rows(hosp_ens, ed_ens)
+if (nrow(nssp_dat) > 0) {
+  combined <- bind_rows(hosp_ens, nssp_dat |> dplyr::select(-model_id))
 } else {
-  message(ref_date, ": no ED-visit forecasts from both of ", paste(ed_models, collapse = " and "),
-          ", publishing hosp-only")
+  message(ref_date, ": no UMass-gbqr_4src_nssp output found, publishing hosp-only")
   combined <- hosp_ens
 }
 
