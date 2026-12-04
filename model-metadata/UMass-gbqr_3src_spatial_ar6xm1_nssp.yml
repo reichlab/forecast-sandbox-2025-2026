@@ -1,0 +1,51 @@
+team_name: "UMass-Amherst"
+team_abbr: "UMass"
+model_name: "Ensemble of spatial GBQR and AR6 (holiday effects, level-dependent sd), combined with gbqr_4src_nssp for ED visits"
+model_abbr: "gbqr_3src_spatial_ar6xm1_nssp"
+model_version: "1.0"
+model_contributors: [
+  {
+    "name": "Thomas Robacker",
+    "affiliation": "UMass Amherst",
+    "email": "trobacker@umass.edu"
+  },
+  {
+    "name": "Li Shandross",
+    "affiliation": "UMass Amherst",
+    "email": "lshandross@umass.edu"
+  },
+  {
+    "name": "Evan Ray",
+    "affiliation": "UMass Amherst",
+    "email": "elray@umass.edu"
+  },
+  {
+    "name": "Nick Reich",
+    "affiliation": "UMass Amherst",
+    "email": "nick@umass.edu"
+  }
+]
+license: "CC-BY-4.0"
+designated_model: true
+methods: "UMass-gbqr_3src_spatial_ar6xm1 (wk inc flu hosp) row-bound with UMass-gbqr_4src_nssp (wk inc flu prop ed visits)."
+data_inputs: "Weekly incident flu hospitalizations from NHSN; ILINet; FluSurv-NET; NSSP ED visits."
+methods_long: "
+  Combines two ensembles into one submission file, one row-bind per reference date:
+   1. UMass-gbqr_3src_spatial_ar6xm1 (target: wk inc flu hosp): an equally weighted quantile
+      average of UMass-gbqr_3src_spatial (UMass-gbqr_3src for US) and
+      UMass-AR6_fP_tP_cal_xm1_slsp_shared. See UMass-gbqr_3src_spatial_ar6xm1.yml.
+   2. UMass-gbqr_4src_nssp (target: wk inc flu prop ed visits): a standalone gradient boosting
+      quantile regression model with NSSP as its main source, supplemented by NHSN, ILINet, and
+      FluSurv-NET. Not blended with anything; included as-is, as in
+      UMass-gbqr_3src_spatial_wisar_nssp. (UMass-gbqr_4src_ar6xm1_nssp, which adds the AR model
+      fit to NSSP, is not used: that AR model's upper quantiles go far above FluSight's cap of
+      0.25 on this target.)
+  For reference dates without ED-visit forecasts (NSSP's holiday reporting lag on 2025-11-29,
+  2025-12-27 and 2026-01-03, or an NSSP release that is behind), this submission contains the
+  hosp-target forecast alone.
+  Produced by src/gbqr_3src_spatial_ar6xm1, a self-contained pipeline that runs all four
+  component model fits and the ensembling/row-bind step with one command. It replaces
+  UMass-gbqr_3src_spatial_wisar_nssp as the UMass-flusion submission from 2026-12-05.
+  "
+ensemble_of_models: true
+ensemble_of_hub_models: true
