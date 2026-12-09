@@ -8,10 +8,25 @@ GBQR direct peak model (`idmodels.peak.PeakGBQRModel`) with separate feature set
 - peak size: **core + SB** (synchrony + burden) features, as in `peak_gbqr_sb`
 - peak timing: **core + holiday** features, as in `peak_gbqr_core_hol`
 
+Changes from the 2026-12-12 forecast on (idmodels branch `peakgb-size-tuning`; variant `Tmed_lr1_rev20` in
+`analysis/peak-models/size-tuning/`):
+
+- the upper peak-size quantile models (levels above 0.5) start boosting from the median of the training target
+  (`size_init="median"`) rather than from their own unconditional quantile, with learning rate 0.1
+  (`size_learning_rate=0.1`; default 0.05). Before, the upper quantiles stayed several times the observed peak for
+  months after it (median 99% quantile about 5-10x the true peak); now they come down to it.
+- NHSN revisions are simulated for the 20 most recent weeks (`revision_max_lag=20`; default 10), which keeps late
+  upward revisions of the peak inside the intervals.
+
+In the NHSN real-time hindcasts (2023/24-2025/26, states and US) peak-size WIS is about 4% lower than the model before
+2026-12-12 (6% in 2024/25-2025/26) and log-WIS about the same, with 95% coverage 0.87 vs 0.90: the true peak is above
+the 97.5% quantile more often in the last six weeks before it. Peak-week forecasts change only through the revision
+horizon (about neutral). Scores: `analysis/peak-models/size-tuning/nhsn-summary.txt`.
+
 Everything else is the `PeakGBQRModelConfig` default: training on NHSN, ILINet and FluSurv-NET seasons before the
 forecast season, 25 bags over seasons, NHSN revision simulation (200 draws), peak-week probabilities floored at 1e-4.
-Size and timing are fitted independently, so the hindcast scores of this combination equal those of `peak_gbqr_sb`
-for peak size and `peak_gbqr_core_hol` for peak timing (`model-output/`, 2023/24–2025/26). Methods:
+Size and timing are fitted independently; before 2026-12-12 the hindcast scores of this combination equal those of
+`peak_gbqr_sb` for peak size and `peak_gbqr_core_hol` for peak timing (`model-output/`, 2023/24–2025/26). Methods:
 `analysis/peak-models/peak-models-methods.qmd`.
 
 The folder is laid out like the models in [reichlab/operational-models](https://github.com/reichlab/operational-models)

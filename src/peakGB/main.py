@@ -30,11 +30,20 @@ Q_LABELS = ["0.01", "0.025", "0.05", "0.1", "0.15", "0.2", "0.25", "0.3", "0.35"
 
 def build_model_config() -> PeakGBQRModelConfig:
     # peak size: core + SB (synchrony + burden) features; peak timing: core + holiday-week features.
-    # Everything else (training sources ILINet + FluSurv-NET, 25 bags, revision simulation, pmf floor) is the default.
+    # From the 2026-12-12 forecast on (variant Tmed_lr1_rev20 of the size-tuning hindcasts in
+    # analysis/peak-models/size-tuning/), to stop the upper size quantiles staying several times the peak after it:
+    # - the upper size quantile models (levels above 0.5) start boosting from the median of the training target rather
+    #   than from their own unconditional quantile, with learning rate 0.1 (default 0.05) for the size models;
+    # - NHSN revisions are simulated for the 20 most recent weeks (default 10), so late upward revisions of the peak
+    #   are still covered.
+    # Everything else (training sources ILINet + FluSurv-NET, 25 bags, 200 revision draws, pmf floor) is the default.
     return PeakGBQRModelConfig(
         model_name=MODEL_NAME,
         size_feature_groups=["core", "sb"],
         timing_feature_groups=["core", "holiday"],
+        size_init="median",
+        size_learning_rate=0.1,
+        revision_max_lag=20,
     )
 
 
