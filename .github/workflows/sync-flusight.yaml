@@ -1,0 +1,127 @@
+name: Sync FluSight data
+
+# Weekly copy of FluSight's oracle output and FluSight-baseline forecasts into this hub (src/sync_flusight/).
+# Opens a pull request from the `automation/sync-flusight` branch, or updates the one already open, so each sync
+# is still reviewed before it reaches main. Run it by hand from the Actions tab with "Run workflow".
+on:
+  schedule:
+    - cron: "0 15 * * 4" # Thursdays 15:00 UTC (10/11am Eastern), after FluSight's Wednesday target-data update
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-flusight
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event.repository.fork != true
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        # explicit bash adds -o pipefail, so a failed sync piped through tee still fails the step
+        shell: bash
+    env:
+      BRANCH: automation/sync-flusight
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github
+            src/sync_flusight
+            hub-config
+            target-data
+            model-metadata
+            model-output/FluSight-baseline
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync from FluSight-forecast-hub
+        run: python3 src/sync_flusight/sync_flusight.py | tee sync-log.txt
+
+      - name: Check for changes
+        id: changes
+        run: |
+          git add -A target-data model-output/FluSight-baseline
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with FluSight; nothing to do."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --cached --name-only --diff-filter=A -- model-output > new-files.txt
+            git diff --cached --stat
+          fi
+
+      # Pull requests opened with GITHUB_TOKEN don't start other workflows, so validate-submission won't run on
+      # the PR this job opens. Validate the new baseline files here instead, before anything is pushed.
+      - uses: r-lib/actions/setup-r@v2
+        if: steps.changes.outputs.changed == 'true'
+        with:
+          install-r: false
+          use-public-rspm: true
+          extra-repositories: 'https://hubverse-org.r-universe.dev'
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        if: steps.changes.outputs.changed == 'true'
+        with:
+          packages: |
+            any::hubValidations
+
+      - name: Validate new baseline files
+        if: steps.changes.outputs.changed == 'true'
+        shell: Rscript {0}
+        run: |
+          files <- sub("^model-output/", "", readLines("new-files.txt"))
+          for (f in files) {
+            cat("Validating", f, "\n")
+            v <- hubValidations::validate_submission(".", f, skip_submit_window_check = TRUE)
+            hubValidations::check_for_errors(v, verbose = TRUE)
+          }
+
+      - name: Open or update pull request
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          as_of=$(sed -n 2p target-data/oracle-output.csv | cut -d, -f1)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git commit -q -m "Sync FluSight oracle output and baseline (oracle as_of $as_of)"
+          git push --force origin "$BRANCH"
+
+          {
+            echo "Automated weekly sync from cdcepi/FluSight-forecast-hub, made by \`.github/workflows/sync-flusight.yaml\` with \`src/sync_flusight/sync_flusight.py\`."
+            echo
+            echo "- **\`target-data/oracle-output.csv\`**: FluSight's version as_of $as_of. Every row shows as changed because the \`as_of\` column changes."
+            if [ -s new-files.txt ]; then
+              echo "- **New baseline files** (validated with \`hubValidations::validate_submission\` in this workflow run):"
+              sed 's/^/  - `/; s/$/`/' new-files.txt
+            else
+              echo "- No new baseline files."
+            fi
+            echo
+            echo "The submission check doesn't run on pull requests opened by GitHub Actions; validation ran in the workflow run that opened this PR: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "If this PR is still open next week, the next run replaces its contents with a fresh sync from \`main\`."
+            echo
+            echo '```'
+            cat sync-log.txt
+            echo '```'
+          } > pr-body.md
+
+          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "Sync FluSight oracle output and baseline (oracle as_of $as_of)" --body-file pr-body.md
+            echo "Updated pull request #$pr"
+          elif ! gh pr create --base main --head "$BRANCH" \
+                 --title "Sync FluSight oracle output and baseline (oracle as_of $as_of)" --body-file pr-body.md; then
+            echo "::error::Could not open the pull request. A repository admin needs to enable Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests'. The synced data is on the $BRANCH branch: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$BRANCH"
+            exit 1
+          fi
