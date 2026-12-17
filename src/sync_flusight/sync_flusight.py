@@ -12,7 +12,8 @@ Run weekly during the season (after FluSight's Wednesday target-data update / Th
     python3 src/sync_flusight/sync_flusight.py --since 2025-11-22   # any other window of reference dates
 
 Baseline files that already exist locally are left alone unless --overwrite is given. Only reference dates listed in
-hub-config/tasks.json and not in the future are fetched. Standard library only.
+hub-config/tasks.json and no later than the coming Saturday are fetched (FluSight publishes a Saturday's baseline on
+the Wednesday before). Standard library only.
 """
 import argparse
 import csv
@@ -69,9 +70,11 @@ def sync_oracle(hub: Path) -> None:
 
 def sync_baseline(hub: Path, since: str, overwrite: bool) -> None:
     ref_dates, locations = hub_reference_dates_and_locations(hub)
-    today = dt.date.today().isoformat()
+    # FluSight publishes each Saturday's baseline on the Wednesday before it, so look ahead to the coming Saturday:
+    # a mid-week run then gets the newest round's baseline instead of picking it up a week late.
+    latest = (dt.date.today() + dt.timedelta(days=6)).isoformat()
     out_dir = hub / "model-output" / BASELINE
-    for ref_date in (d for d in ref_dates if since <= d <= today):
+    for ref_date in (d for d in ref_dates if since <= d <= latest):
         out = out_dir / f"{ref_date}-{BASELINE}.csv"
         if out.exists() and not overwrite:
             continue
