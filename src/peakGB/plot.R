@@ -1,9 +1,10 @@
 # PDF of one UMass-peakGB forecast: one panel per location (6 per page), drawn with plot_peak_forecast() from
 # analysis/peak-models/R/slides_helpers.R in the forecast sandbox (copied here so this folder is self-contained).
 #
-# Usage (from this directory, after main.py): Rscript plot.R <reference_date>
+# Usage (from this directory, after main.py): Rscript plot.R <reference_date> [linear]
 # Reads output/model-output/UMass-peakGB/<reference_date>-UMass-peakGB.csv and the NHSN release of the Wednesday
-# before the reference date; writes output/plots/<reference_date>-UMass-peakGB.pdf.
+# before the reference date; writes output/plots/<reference_date>-UMass-peakGB.pdf (log y axis), or with `linear`,
+# output/plots/<reference_date>-UMass-peakGB-linear.pdf (unscaled y axis starting at 0).
 
 suppressPackageStartupMessages({
   library(dplyr)
@@ -45,12 +46,15 @@ past_seasons <- function(weekly, season_) {
 # One forecast: data as published on the forecast date (solid), final data (dashed, optional), past seasons (thin
 # grey, on this season's calendar), the peak-size forecast as horizontal bands (95% light, 50% darker, median line)
 # at each model's most likely peak week, and below it one peak-week pmf panel per model on the same date axis.
+# `pmf_max`: if given, the pmf panel's y axis runs from 0 to this probability (use the largest probability across all
+# panels to put every location on the same pmf scale); otherwise to the panel's own largest probability.
 #   prelim: date, value (as published on ref_date) · final: date, value · past: season, date, value
 #   pmf: model, week, value · size_q: model, tau, value (at least 0.025, 0.25, 0.5, 0.75, 0.975)
 # Copied from analysis/peak-models/R/slides_helpers.R (forecast sandbox), with a `title` argument added.
 plot_peak_forecast <- function(prelim, pmf, ref_date, final = NULL, past = NULL, size_q = NULL,
                                models = unique(pmf$model), xlim = NULL, truth = NULL,
-                               ylab = "Weekly admissions\n(log scale)", heights = NULL, band_width = 7, title = NULL) {
+                               ylab = "Weekly admissions\n(log scale)", heights = NULL, band_width = 7, title = NULL,
+                               log_y = TRUE, pmf_max = NULL) {
   models <- intersect(models, unique(as.character(pmf$model)))
   if (is.null(xlim)) xlim <- range(pmf$week) + c(-4, 4)
   inx <- function(d) if (is.null(d)) NULL else filter(d, date >= xlim[1], date <= xlim[2], value > 0)
@@ -86,25 +90,36 @@ plot_peak_forecast <- function(prelim, pmf, ref_date, final = NULL, past = NULL,
   if (!is.null(truth)) top <- top + geom_vline(xintercept = truth, color = "#d9531e", linewidth = 0.8, linetype = "22")
   top <- top + xs + scale_fill_manual(values = MODEL_COLORS, guide = "none") +
     scale_color_manual(values = MODEL_COLORS, guide = "none") +
-    scale_y_log10(ylab, labels = label_comma()) + theme(axis.text.x = element_blank())
+    (if (log_y) scale_y_log10(ylab, labels = label_comma()) else
+       scale_y_continuous(ylab, labels = label_comma(), limits = c(0, NA))) +
+    theme(axis.text.x = element_blank())
   if (!is.null(title)) top <- top + labs(title = title)
-  # weeks where the cumulative peak-week probability first reaches 25%, 50% and 75% (a dot above that week's bar;
-  # dots for quartiles falling in the same week are stacked)
+  # weeks where the cumulative peak-week probability first reaches 25%, 50% and 75%: a dot just below the x axis
+  # under that week's bar, drawn in the margin outside the panel (clip off) so the bars keep the full panel height;
+  # dots for quartiles falling in the same week sit side by side
   qd <- pmf |> filter(model %in% models) |> mutate(model = factor(model, levels = models)) |>
-    group_by(model) |> arrange(week, .by_group = TRUE) |> mutate(cum = cumsum(value), top = max(value)) |>
+    group_by(model) |> arrange(week, .by_group = TRUE) |>
+    mutate(cum = cumsum(value), top = if (is.null(pmf_max)) max(value) else pmf_max) |>
     reframe(p = c(0.25, 0.5, 0.75), week = week[vapply(p, function(x) which(cum >= x - 1e-9)[1], 1L)],
             value = value[vapply(p, function(x) which(cum >= x - 1e-9)[1], 1L)], top = top[1]) |>
-    group_by(model, week) |> mutate(y = value + top * (0.1 + 0.12 * (row_number() - 1))) |> ungroup()
+    group_by(model, week) |> mutate(x = week + (row_number() - (n() + 1) / 2) * 2.2, y = -top * 0.06) |> ungroup()
+  pmf_top <- if (is.null(pmf_max)) max(pmf$value[pmf$model %in% models]) else pmf_max
   bottom <- pmf |> filter(model %in% models) |> mutate(model = factor(model, levels = models)) |>
     ggplot(aes(week, value, fill = model)) + geom_col(width = 5.5) +
-    geom_point(data = qd, aes(week, y), inherit.aes = FALSE, color = INK, size = 1.4) +
+    geom_hline(yintercept = 0, color = INK2, linewidth = 0.3) +
+    geom_point(data = qd, aes(x, y), inherit.aes = FALSE, color = INK, size = 1.2) +
     geom_vline(xintercept = ref_date, color = INK2, linewidth = 0.6) +
     facet_wrap(~model, ncol = 1, strip.position = "right") + xs +
     scale_fill_manual(values = MODEL_COLORS, guide = "none") +
-    scale_y_continuous("P(peak in week)", labels = label_percent(), n.breaks = 3) +
+    # the panel spans 0..pmf_top; oob_keep keeps the dots (y < 0) so they draw in the margin below the axis
+    scale_y_continuous("P(peak in week)", labels = label_percent(), limits = c(0, pmf_top), n.breaks = 3,
+                       oob = oob_keep, expand = expansion(mult = c(0, 0.03))) +
+    coord_cartesian(clip = "off") +
     theme(strip.text.y = element_text(angle = 0, hjust = 0, face = "bold"),
           # gridlines mark the 1st of each month; start each month's name at its gridline
-          axis.text.x = element_text(hjust = 0, margin = margin(t = 2)))
+          # top margin makes room for the quartile dots between the axis and the month names
+          # (ggplot2 4.0 only honours this margin on axis.text.x.bottom)
+          axis.text.x.bottom = element_text(hjust = 0, margin = margin(t = 10)))
   if (!is.null(truth)) bottom <- bottom + geom_vline(xintercept = truth, color = "#d9531e", linewidth = 0.8,
                                                      linetype = "22")
   if (is.null(heights)) heights <- c(1.6, 0.55 * length(models))
@@ -113,7 +128,17 @@ plot_peak_forecast <- function(prelim, pmf, ref_date, final = NULL, past = NULL,
 
 args <- commandArgs(trailingOnly = TRUE)
 ref_date <- as.Date(args[1])
-data_date <- ref_date - 3  # the NHSN release (Wednesday) used by the forecast
+log_y <- !identical(args[2], "linear")
+# The NHSN release used by the forecast: the latest snapshot on or before ref_date, as in iddata (usually the
+# Wednesday release, but a delayed release can be archived on a later day). List the previous year's snapshots too: for
+# a reference date in the first days of January the latest release is from December.
+s3_listing <- paste(vapply(as.integer(format(ref_date, "%Y")) - 1:0, function(year) {
+  paste(readLines(paste0("https://infectious-disease-data.s3.amazonaws.com/?list-type=2&prefix=",
+                         "data-raw/influenza-nhsn/nhsn-", year), warn = FALSE), collapse = "")
+}, character(1)), collapse = "")
+snapshot_dates <- as.Date(regmatches(s3_listing, gregexpr("(?<=nhsn-)\\d{4}-\\d{2}-\\d{2}(?=\\.csv)", s3_listing,
+                                                          perl = TRUE))[[1]])
+data_date <- max(snapshot_dates[snapshot_dates <= ref_date])
 
 fc <- read_csv(paste0("output/model-output/", MODEL, "/", ref_date, "-", MODEL, ".csv"),
                col_types = cols(.default = col_character()))
@@ -130,7 +155,7 @@ nhsn <- read_csv(paste0("https://infectious-disease-data.s3.amazonaws.com/data-r
   filter(!is.na(value))
 loc_name <- setNames(locations$location_name, locations$location)
 loc_name["US"] <- "United States"
-out_pdf <- paste0("output/plots/", ref_date, "-", MODEL, ".pdf")
+out_pdf <- paste0("output/plots/", ref_date, "-", MODEL, if (log_y) "" else "-linear", ".pdf")
 
 season <- season_of(ref_date)
 fc <- fc |> mutate(model = MODEL, value = as.numeric(value))
@@ -140,6 +165,9 @@ size_all <- fc |> filter(target == "peak inc flu hosp") |> transmute(location, m
 # US first, then alphabetical by name
 locs <- unique(fc$location)
 locs <- locs[order(locs != "US", loc_name[locs])]
+
+# one pmf scale for every location: the largest peak-week probability in this forecast
+pmf_max <- max(pmf_all$value)
 
 # x axis: from 9 weeks before the first peak-week Saturday (shows the season so far) to the end of the window
 xlim <- c(min(pmf_all$week) - 9 * 7, max(pmf_all$week) + 4)
@@ -152,7 +180,8 @@ panels <- lapply(locs, function(loc) {
     ref_date = ref_date,
     past = past_seasons(weekly, season) |> filter(season >= "2022/23"),
     size_q = size_all |> filter(location == loc) |> select(-location),
-    models = MODEL, xlim = xlim, ylab = "Weekly admissions\n(log scale)",
+    models = MODEL, xlim = xlim, ylab = if (log_y) "Weekly admissions\n(log scale)" else "Weekly admissions",
+    log_y = log_y, pmf_max = pmf_max,
     title = unname(ifelse(is.na(loc_name[loc]), loc, loc_name[loc]))
   ) & theme(strip.text.y = element_blank())
 })
@@ -169,7 +198,7 @@ for (p in seq_along(pages)) {
                              "grey: earlier seasons (since 2022/23) on this season's calendar.",
                              "\nBand: peak-size median, 50% and 95% intervals, at the most likely peak week.",
                              "Bars: probability that each week is the peak week;",
-                             "dots: weeks where the cumulative probability reaches 25%, 50% and 75%."),
+                             "dots below the axis: weeks where the cumulative probability reaches 25%, 50% and 75%."),
             theme = theme(plot.title = element_text(face = "bold", size = 13))))
 }
 invisible(dev.off())
