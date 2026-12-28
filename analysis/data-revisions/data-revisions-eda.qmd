@@ -1,0 +1,680 @@
+---
+title: "How much do NHSN data revisions hurt the forecasts?"
+subtitle: "Exploratory analysis of first-published vs final NHSN flu admissions, 2024/25 – 2025/26"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Code"
+    embed-resources: true
+    fig-width: 10
+    fig-height: 5.5
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(patchwork)
+  library(scales)
+  library(arrow)
+})
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(), plot.title.position = "plot",
+                  plot.title = element_text(face = "bold"), legend.position = "bottom"))
+
+# revision data from build_revision_dataset.R, forecast scores from prep_data.R (run both first, from the repository root)
+ds <- read_parquet("data/revision_dataset.parquet")
+panel <- read_parquet("data/revision_panel.parquet")
+scores <- read_parquet("data/scores.parquet")
+quants <- read_parquet("data/quantiles.parquet")
+locations <- readr::read_csv("../../auxiliary-data/locations.csv", show_col_types = FALSE) |>
+  select(abbreviation, location, location_name)
+
+TOP <- c("UMass-gbqr_5src_nihflu_otid10", "UMass-gbqr_4src_spatial", "UMass-gbqr_3src_spatial", "UMass-gbqr_4src")
+short <- function(m) sub("^(UMass|FluSight)-", "", m)
+MODEL_LEVELS <- short(c(TOP, "UMass-flusion", "UMass-WISAR6_fourthroot_adaptive_t", "FluSight-baseline"))
+# same colors as the top-models notebook for the four top models; the others in neutral tones
+MODEL_COLORS <- setNames(c("#2a78d6", "#eb6834", "#1baf7a", "#8e5ac8", "#b0892c", "#5f6b7a", "#a3a3a3"), MODEL_LEVELS)
+CLASS_COLORS <- c(major = "#eb6834", severe = "#8b1a1a")
+season_of <- function(date) {
+  y <- as.integer(format(date, "%Y")) - (as.integer(format(date, "%m")) < 8)
+  paste0(y, "/", substr(y + 1, 3, 4))
+}
+pct <- percent_format(1)
+```
+
+## What this notebook asks
+
+The NHSN counts of weekly flu hospital admissions that the models see when they make a forecast are not the counts they are scored against. The most recent week in each Wednesday release is often incomplete, because some hospitals have not reported yet, and it is filled in over the following weeks. The [top-models notebook](../top-models/top-models-comparison.qmd) showed a few forecasts where this went badly wrong. In Arizona (2024-12-28), Georgia (2026-01-24) and Alabama (2026-01-31), the latest week was published far below its final value, the models took the drop at face value, and every model scored poorly.
+
+This notebook asks four questions:
+
+1. How often are the first-published counts revised, and by how much?
+2. Which forecasts were made on data that were later revised by a lot? (The catalog.)
+3. How much worse do the models score at those times?
+4. Do the other data streams show the same problem at the same time? If NSSP emergency-department data or the number of hospitals reporting look normal while NHSN drops, could that flag a bad NHSN week in real time?
+
+All of this is descriptive. It fits no new forecasting models. The last section lists what a model-based follow-up would add.
+
+## Data and definitions
+
+```{r definitions}
+states <- locations |> filter(!location %in% c("US", "72"))
+# in-season weeks whose final value has settled (at least 12 weeks old), 50 states and DC
+wk <- ds |> filter(settled, location %in% states$location) |>
+  mutate(season = season_of(week_end), reference_date = week_end + 7)
+releases_wed <- panel |> filter(release_type == "wednesday") |> distinct(release_date)
+finals <- ds |> select(location, week_end, admissions_final, hosp_reporting_final, pct_reporting_final, nssp_pct_ed_final)
+```
+
+- **Source.** The NHSN data come from the [Delphi Epidata v5 API](https://cmu-delphi.github.io/delphi-epidata/) archive, assembled by `build_revision_dataset.R`. The archive records every change to a value with the date it was published, for both releases CDC makes each week: the preliminary Wednesday release that FluSight uses, and a Friday update. From it we can rebuild what each release showed. The data start with the release of `r format(min(panel$release_date), "%b %d %Y")`, shortly after NHSN reporting became mandatory in November 2024. There are `r nrow(releases_wed)` Wednesday releases through `r format(max(panel$release_date), "%b %d %Y")`. The rebuilt Wednesday releases match the Reich Lab's archived NHSN files, which the models load, for every lag-0 value.
+- **What is in each release.** For each location and week, the archive has:
+  - flu admissions;
+  - the number of hospitals reporting flu admissions, and the percent of the location's hospitals that number is;
+  - NSSP's percentage of emergency department visits that are for influenza, as of the same date.
+- **The release used by a forecast.** For a forecast with reference date *r* (a Saturday), this is the Wednesday release of that week (*r* − 3 days; the nearest weekday in holiday weeks). Its most recent week ends on *r* − 7 days, the week the hub calls horizon −1. **Lag 0** is that week, lag 1 the week before it, and so on. One week has no Wednesday release with new data: in the week of January 19–25, 2025, probably because of the federal health communications pause that began then, the week ending January 18 was first published on Friday, January 24. That week has no lag-0 value and shows as a blank column in the heatmap. The forecasts dated January 25 were made on data whose latest week ended January 11.
+- **Final value and settled weeks.** The final value of a week is its value in the latest release. A week counts as **settled** if it is at least 12 weeks older than the latest release, so that its final value is unlikely to change again. Only settled weeks are analyzed.
+- **In-season weeks.** Weeks ending October 1 through May 31 only. In the off-season counts are small and revisions mostly noise.
+- **Revision.** For a week at a given lag, the revision is the final count relative to the count published at that lag, $\frac{\text{final} + 1}{\text{published} + 1} - 1$. A revision of +100% means the week was first published at half its final value. The +1 keeps weeks with zero admissions defined. For analysis we often use the log of the ratio, so that halving and doubling are equally far from zero.
+- **Major and severe revisions.** A revision is **major** if the count changed by at least 10%, in either direction, and **severe** if it changed by at least 50%. No minimum change in admissions is required. A small state can have a large revision of only a few admissions, so these classes include some changes of a handful of admissions. The dataset's `rev_abs` column (final − first, in admissions) allows a size filter later.
+- **Locations.** The 50 states and DC, as in the dashboard's main table. The US total and Puerto Rico are left out of the summaries. Puerto Rico's first-published counts have repeatedly been a few percent of their final values, which would dominate every summary.
+- **Hospitals reporting, relative to typical (`completeness`).** NHSN publishes the percent of each location's hospitals reporting. But even in complete weeks many states sit at 85–95%, so what matters is how a week compares with the state's own recent level. Completeness is the latest week's number of hospitals reporting divided by the median for weeks 2–4 back in the same release. Those older weeks are close to complete when the release is published.
+- **Scores.** WIS and log-WIS (WIS on the log(x + 1) scale), computed with `hubEvals` against the hub's final target data. They cover horizons 0–3, the reference dates of 2024/25 and 2025/26, and seven models: the four top sandbox models, `flusion`, `WISAR6_fourthroot_adaptive_t`, and `FluSight-baseline`.
+
+```{r events}
+# the latest two weeks of each Wednesday release (lags 0 and 1), as published, for the week-over-week changes
+wed01 <- panel |> filter(release_type == "wednesday", lag <= 1) |>
+  select(location, reference_date, lag, admissions, nssp_pct_ed) |>
+  pivot_wider(names_from = lag, values_from = c(admissions, nssp_pct_ed))
+
+events <- wk |>
+  left_join(wed01, by = c("location", "reference_date")) |>
+  left_join(finals |> transmute(location, week_end = week_end + 7, final_prev = admissions_final),
+            by = c("location", "week_end")) |>
+  mutate(pub_0 = admissions_first, pub_1 = admissions_1, final_0 = admissions_final,
+         ratio = (final_0 + 1) / (pub_0 + 1), lrev = log(ratio), change = rev_abs,
+         class = case_when(abs(ratio - 1) >= 0.5 ~ "severe", abs(ratio - 1) >= 0.1 ~ "major", TRUE ~ "minor or none"),
+         class = factor(class, c("minor or none", "major", "severe")),
+         direction = ifelse(change > 0, "revised up (first count too low)", "revised down (first count too high)"),
+         # week-over-week log changes, as published in the release the forecast used
+         nhsn_wow = log((pub_0 + 1) / (pub_1 + 1)),
+         nssp_wow = log((nssp_pct_ed_0 + 0.05) / (nssp_pct_ed_1 + 0.05)),
+         gap = nhsn_wow - nssp_wow,
+         hosp_rev = log(hosp_reporting_final / hosp_reporting_first),
+         fixed_friday = !is.na(admissions_friday) &
+           abs(log((admissions_friday + 1) / (final_0 + 1))) < abs(lrev) / 2)
+
+# published vs final at lags 0-6 of every Wednesday release, settled in-season weeks
+lagged <- panel |> filter(release_type == "wednesday", lag <= 6, location %in% states$location) |>
+  inner_join(wk |> select(location, week_end, season, admissions_final), by = c("location", "week_end")) |>
+  mutate(ratio = (admissions_final + 1) / (admissions + 1),
+         major = abs(ratio - 1) >= 0.10, severe = abs(ratio - 1) >= 0.50)
+lag0 <- filter(lagged, lag == 0)
+```
+
+The analysis covers `r nrow(events)` state-weeks: `r n_distinct(events$week_end)` in-season weeks in two seasons, `r paste(sort(unique(events$season)), collapse = " and ")`.
+
+## 1. How large are the revisions?
+
+```{r rev-by-lag}
+#| fig-height: 4.5
+lag_summary <- lagged |> group_by(season, lag) |>
+  summarise(n = n(), `major (>= 10%)` = mean(major), `severe (>= 50%)` = mean(severe), .groups = "drop")
+lag_summary |> pivot_longer(c(`major (>= 10%)`, `severe (>= 50%)`)) |>
+  ggplot(aes(lag, value, color = season)) + geom_line(linewidth = 0.8) + geom_point(size = 2) +
+  facet_wrap(~name, scales = "free_y") +
+  scale_y_continuous(labels = pct) + scale_x_continuous(breaks = 0:6) +
+  scale_color_manual(NULL, values = c("2024/25" = "#2a78d6", "2025/26" = "#eb6834")) +
+  labs(title = "Share of state-weeks later revised by a lot, by how recent the week was in the release",
+       subtitle = "lag 0 = the most recent week in a Wednesday release (the week ending 7 days before the reference date)",
+       x = "lag (weeks)", y = "share of state-weeks")
+```
+
+```{r rev-table}
+thresholds <- c(0.05, 0.10, 0.25, 0.50)
+rev_tab <- lag0 |> group_by(season) |>
+  summarise(`state-weeks` = n(), `median revision` = pct(median(ratio - 1)),
+            !!!setNames(lapply(thresholds, \(t) rlang::expr(pct(mean(abs(ratio - 1) >= !!t)))),
+                        paste0(">= ", percent(thresholds), " (any direction)")),
+            `>= 10%, revised up` = pct(mean(ratio - 1 >= 0.1)),
+            `>= 10%, revised down` = pct(mean(1 - ratio >= 0.1)),
+            `>= 10% and >= 20 admissions` = pct(mean(abs(ratio - 1) >= 0.1 & abs(admissions_final - admissions) >= 20)))
+knitr::kable(rev_tab, caption = "Revisions of the most recent week (lag 0), 50 states and DC, in-season settled weeks")
+```
+
+**Takeaways:**
+
+- **Revisions are almost entirely a lag-0 problem.** `r pct(mean(lag0$major))` of states' most recent weeks were later revised by at least 10%. One week later (lag 1) the share is already down to `r pct(mean(lagged$major[lagged$lag == 1]))`.
+- **Most revisions are upward:** the first count is too low because some hospitals had not reported yet. The median lag-0 revision is `r pct(median(lag0$ratio - 1))`, but the distribution has a long upper tail.
+- **The two seasons look alike:** `r pct(mean(lag0$major[lag0$season == "2024/25"]))` and `r pct(mean(lag0$major[lag0$season == "2025/26"]))` of lag-0 weeks revised by at least 10%, `r pct(mean(lag0$severe[lag0$season == "2024/25"]))` and `r pct(mean(lag0$severe[lag0$season == "2025/26"]))` by at least 50%.
+- **Small counts account for many of the large percentage revisions.** Only 40–50% of the ≥ 10% revisions also changed the count by at least 20 admissions (last column). The rest are changes of a few admissions in small states or low weeks.
+
+```{r rev-heatmap}
+#| fig-height: 10
+heat <- events |> mutate(rev_capped = pmax(pmin(lrev, log(3)), -log(3)))
+# states ordered by their mean absolute log revision (capped), which grows with both the size and the frequency of
+# revisions; the most revised state at the top
+state_order <- heat |> group_by(abbreviation) |> summarise(score = mean(abs(rev_capped))) |> arrange(score)
+heat <- heat |> mutate(abbreviation = factor(abbreviation, state_order$abbreviation))
+ggplot(heat, aes(reference_date, abbreviation, fill = rev_capped)) +
+  geom_tile(color = "white", linewidth = 0.2) +
+  facet_grid(~season, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "#2a78d6", mid = "#f2f2f2", high = "#c2410c", midpoint = 0,
+                       breaks = log(c(1 / 3, 1 / 1.5, 1, 1.5, 3)), labels = c("÷3", "÷1.5", "none", "×1.5", "×3"),
+                       name = "final / first published (lag 0)") +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  labs(title = "Revision of the latest week, for every forecast",
+       subtitle = "orange: first count too low (revised up); blue: too high; capped at ×3 / ÷3\nstates ordered by mean absolute revision over both seasons, most revised at the top",
+       x = "reference date", y = NULL) +
+  theme(panel.grid = element_blank(), axis.text.y = element_text(size = 7), legend.key.width = unit(1.5, "cm"))
+```
+
+```{r busy-weeks}
+busy <- events |> group_by(reference_date) |>
+  summarise(major = sum(class != "minor or none"), severe = sum(class == "severe")) |> arrange(desc(severe), desc(major))
+top_states <- head(rev(levels(heat$abbreviation)), 6)
+```
+
+The heatmap shows a few patterns:
+
+- **Most of the map is pale orange.** A modest upward revision of the latest week is the norm, not the exception, in nearly every state.
+- **Vertical stripes**: weeks when many states were under-reported at once. The worst were `r format(busy$reference_date[1], "%b %d %Y")` (`r busy$severe[1]` states with a severe revision) and `r format(busy$reference_date[2], "%b %d %Y")` (`r busy$severe[2]`). A shared, reporting-wide cause like this hits every model's input in the same week.
+- **Horizontal streaks**: states under-reported week after week. The most revised states overall are `r paste(top_states, collapse = ", ")`. Systematic, persistent under-reporting like this is a bias a revision model can learn.
+- **Isolated dark cells**, such as Arizona on 2024-12-28 and Alabama in January and February 2026: one-off glitches with no warning in the state's earlier weeks.
+
+**Some of the worst Wednesday counts were fixed by the Friday release.** Of the `r sum(events$class == "severe" & !is.na(events$admissions_friday))` severe lag-0 revisions with a Friday release that week, `r sum(events$fixed_friday & events$class == "severe")` were at least halfway corrected two days later. Arizona's week ending 2024-12-21 is one example: 438 admissions on Wednesday, `r comma(events$admissions_friday[events$location == "04" & events$week_end == as.Date("2024-12-21")])` on Friday. FluSight forecasts are due before the Friday release, so this does not help the forecasts directly, but it shows that some of these numbers are processing errors, not slow reporting.
+
+## 2. Catalog of major revisions
+
+One row for each forecast (state × reference date) whose most recent week was later revised by at least 10% (`r sum(events$class != "minor or none")` of the `r nrow(events)` state-weeks). The columns show what was visible in the Wednesday release the forecast used:
+
+- the week-over-week change in NHSN;
+- the same change in NSSP's % of ED visits for flu, when the release already had NSSP's latest week;
+- the percent of the state's hospitals reporting in the latest week, and that week's completeness relative to the state's recent weeks;
+- the eventual revision of the hospital count, and the Friday count.
+
+Hospital counts start with the week ending 2024-12-14. The table is sortable, searchable and filterable. To drop small changes, sort or filter by the "change" column.
+
+```{r catalog}
+catalog <- events |> filter(class != "minor or none") |>
+  arrange(desc(abs(change))) |>
+  transmute(season, state = location_name, `reference date` = reference_date, `latest week` = week_end,
+            class = as.character(class), `first published` = pub_0, final = final_0, change,
+            revision = round(100 * (ratio - 1)), `published week before` = pub_1,
+            `NHSN wk/wk` = round(100 * (exp(nhsn_wow) - 1)),
+            `NSSP wk/wk` = round(100 * (exp(nssp_wow) - 1)),
+            `% hospitals reporting` = round(pct_reporting_first),
+            completeness = round(100 * completeness),
+            `hospitals, later revised` = round(100 * (exp(hosp_rev) - 1)),
+            `Friday count` = admissions_friday)
+reactable::reactable(catalog, searchable = TRUE, filterable = TRUE, defaultPageSize = 15, compact = TRUE, striped = TRUE,
+                     defaultSorted = list(change = "desc"),
+                     columns = list(change = reactable::colDef(name = "change (admissions)"),
+                                    revision = reactable::colDef(name = "revision (%)"),
+                                    `NHSN wk/wk` = reactable::colDef(name = "NHSN wk/wk (%)"),
+                                    `NSSP wk/wk` = reactable::colDef(name = "NSSP wk/wk (%)"),
+                                    completeness = reactable::colDef(name = "completeness (% of typical)"),
+                                    `hospitals, later revised` = reactable::colDef(name = "hospitals later revised (%)")))
+```
+
+```{r catalog-summary}
+knitr::kable(events |> count(season, class) |> group_by(season) |>
+               mutate(share = pct(n / sum(n))) |> ungroup() |>
+               pivot_wider(names_from = class, values_from = c(n, share)),
+             caption = "Forecasts by revision class of their latest week")
+```
+
+## 3. Case studies
+
+Each case has three panels with the same x axis:
+
+- **Top panel:** NHSN admissions as published on the forecast date (dashed, open circles) and final (solid), with the top four models' forecasts. Points are medians, thick bars 50% intervals and thin bars 95% intervals.
+- **Middle panel:** the percent of the state's hospitals reporting flu admissions, as published and final.
+- **Bottom panel:** NSSP's % of ED visits for flu, as published and final.
+
+The three measures have different units, so they get separate panels rather than a shared axis.
+
+```{r case-function}
+LT <- scale_linetype_manual(NULL, values = c(final = "solid", "as published on the forecast date" = "22"))
+plot_case <- function(loc, ref) {
+  ref <- as.Date(ref)
+  lo <- ref - 63; hi <- ref + 28
+  pub <- panel |> filter(release_type == "wednesday", reference_date == ref, location == loc, week_end >= lo) |>
+    mutate(data = "as published on the forecast date")
+  fin <- finals |> filter(location == loc, week_end >= lo, week_end <= hi) |>
+    transmute(week_end, admissions = admissions_final, pct_reporting = pct_reporting_final,
+              nssp_pct_ed = nssp_pct_ed_final, data = "final")
+  d <- bind_rows(pub, fin)
+  f <- quants |> filter(location == loc, reference_date == ref, model_id %in% TOP) |> mutate(model = short(model_id))
+  dodge <- position_dodge(width = 4)
+  xs <- scale_x_date(limits = c(lo - 3, hi + 3), date_labels = "%b %d")
+  vline <- geom_vline(xintercept = ref, linetype = 3)
+  series <- function(var, ylab) {
+    x <- filter(d, !is.na(.data[[var]]))
+    ggplot(x, aes(week_end, .data[[var]])) + geom_line(aes(linetype = data), color = "grey20") +
+      geom_point(data = filter(x, data != "final"), color = "grey20", shape = 1, size = 1.3) +
+      LT + xs + vline + labs(x = NULL, y = ylab)
+  }
+  p1 <- series("admissions", "NHSN admissions") +
+    geom_linerange(data = f, aes(target_end_date, ymin = q0.025, ymax = q0.975, color = model), position = dodge,
+                   alpha = 0.5, inherit.aes = FALSE) +
+    geom_linerange(data = f, aes(target_end_date, ymin = q0.25, ymax = q0.75, color = model), position = dodge,
+                   linewidth = 2, inherit.aes = FALSE) +
+    geom_point(data = f, aes(target_end_date, q0.5, color = model), position = dodge, size = 1.8, inherit.aes = FALSE) +
+    scale_color_manual(NULL, values = MODEL_COLORS) + scale_y_continuous(labels = comma) +
+    labs(title = paste0(locations$location_name[locations$location == loc], ", forecast date ", format(ref, "%b %d %Y")))
+  p1 / series("pct_reporting", "% hospitals reporting") / series("nssp_pct_ed", "NSSP % ED visits") +
+    plot_layout(heights = c(2.2, 1, 1), guides = "collect") & theme(legend.position = "bottom", legend.box = "vertical")
+}
+case_row <- function(loc, ref) events |> filter(location == loc, reference_date == as.Date(ref))
+```
+
+### Arizona, 2024-12-28
+
+```{r case-az}
+#| fig-height: 8
+plot_case("04", "2024-12-28")
+az <- case_row("04", "2024-12-28")
+```
+
+On the forecast date, Arizona's latest week was published as `r comma(az$pub_0)` admissions, down from `r comma(az$pub_1)`. Its final count was `r comma(az$final_0)`, and the season peaked a week later. Every model forecast a decline.
+
+The two warning signs:
+
+- **The hospital count fell:** `r round(az$pct_reporting_first)`% of Arizona's hospitals reported, against about `r round(az$pct_typical)`% in the preceding weeks (completeness `r pct(az$completeness)`).
+- **NSSP:** `r if (is.na(az$nssp_wow)) "the Wednesday release did not yet have NSSP's value for the latest week" else paste0("the % of ED visits for flu changed by ", pct(exp(az$nssp_wow) - 1), " that week, as published")`.
+
+The Friday release two days later corrected the count to `r comma(az$admissions_friday)`.
+
+### Georgia, 2026-01-24
+
+```{r case-ga}
+#| fig-height: 8
+plot_case("13", "2026-01-24")
+ga <- case_row("13", "2026-01-24")
+```
+
+Georgia's case is subtler. The latest week was first published at `r comma(ga$pub_0)`, against a final of `r comma(ga$final_0)` (`r pct(ga$ratio - 1)`), down from `r comma(ga$pub_1)` the week before. Part of that decline was real: the final count still shows a drop of `r pct(1 - ga$final_0 / ga$final_prev)`. The under-report exaggerated a real post-peak decline, at a turning point: counts levelled off and then rose again, so a forecast of continued steep decline did badly.
+
+The warning signs were moderate:
+
+- **Hospitals reporting:** `r round(ga$pct_reporting_first)`%, against about `r round(ga$pct_typical)`% typical (completeness `r pct(ga$completeness)`).
+- **NSSP:** `r if (is.na(ga$nssp_wow)) "the Wednesday release did not yet have NSSP's latest week" else paste0("changed by ", pct(exp(ga$nssp_wow) - 1), " week over week, as published")`.
+
+This is the kind of case a flag would struggle with: a real decline, made worse by a moderate under-report.
+
+### Alabama, 2026-01-31 and 2026-02-21
+
+```{r case-al}
+#| fig-height: 8
+plot_case("01", "2026-01-31")
+al <- case_row("01", "2026-01-31")
+```
+
+```{r case-al2}
+#| fig-height: 8
+plot_case("01", "2026-02-21")
+al2 <- case_row("01", "2026-02-21")
+```
+
+Alabama had the most extreme cases: twice in four weeks, nearly the whole state disappeared from the Wednesday release.
+
+- **2026-01-31:** the latest week was published as `r al$pub_0` admissions, against a final of `r comma(al$final_0)`. Only `r round(al$pct_reporting_first)`% of the state's hospitals reported.
+- **2026-02-21:** `r al2$pub_0` admissions, against a final of `r comma(al2$final_0)`, with `r round(al2$pct_reporting_first)`% of hospitals reporting.
+
+NSSP kept rising throughout. A drop of this size in the percent reporting would be trivial to flag. The Friday release fixed the second case (`r comma(al2$admissions_friday)`) but not the first (`r al$admissions_friday`).
+
+### New Jersey, 2025-03-29 and New York, 2025-12-27
+
+```{r case-nj}
+#| fig-height: 8
+plot_case("34", "2025-03-29")
+```
+
+```{r case-ny}
+#| fig-height: 8
+plot_case("36", "2025-12-27")
+```
+
+```{r case-nj-ny}
+nj <- case_row("34", "2025-03-29"); ny <- case_row("36", "2025-12-27")
+```
+
+These two are large under-reports in different situations.
+
+- **New Jersey, late in the 2024/25 season:**
+  - the latest week was published as `r nj$pub_0` admissions, against a final of `r nj$final_0`;
+  - only `r round(nj$pct_reporting_first)`% of the state's hospitals had reported, an obvious flag.
+- **New York, during the December 2025 rise:**
+  - `r comma(ny$pub_0)` published, against a final of `r comma(ny$final_0)`;
+  - `r round(ny$pct_reporting_first)`% of hospitals reporting, against about `r round(ny$pct_typical)`% typical.
+
+  Large states like New York tend to be under-reported by moderate amounts every week (see the heatmap). A sizeable absolute under-count in such a state looks unremarkable in relative terms.
+
+## 4. How much worse are the scores?
+
+### Comparison method
+
+Large revisions do not happen at random times. They cluster near peaks and holidays, when forecasting is hard anyway, so comparing scores at revision events with scores at all other times would mix the effect of bad data with the effect of a hard week. Instead, each forecast is compared with the same model's forecasts for the same state one week earlier and one week later:
+
+**excess log-WIS** = log-WIS of the forecast − the average log-WIS of the same model and state at the neighboring reference dates.
+
+The neighbors are taken only when their own latest week was not severely revised. Each value is averaged over horizons 0–3.
+
+How to read the numbers: a log-WIS difference of 0.1 is roughly a 10% larger error, in relative terms. An excess near zero means the forecast was about as good as its neighbors.
+
+```{r impact-data}
+fc_scores <- scores |> filter(location %in% states$location) |>
+  group_by(model_id, location, reference_date, scale) |> summarise(wis = mean(wis), .groups = "drop") |>
+  pivot_wider(names_from = scale, values_from = wis) |>
+  inner_join(select(events, reference_date, location, lrev, ratio, change, class, direction, season),
+             by = c("reference_date", "location")) |>
+  mutate(model = factor(short(model_id), MODEL_LEVELS),
+         bin = cut(ratio - 1, c(-Inf, -0.1, 0.1, 0.25, 0.5, 1, Inf),
+                   labels = c("down >= 10%", "within 10%", "up 10-25%", "up 25-50%", "up 50-100%", "up > 100%")))
+refs <- sort(unique(fc_scores$reference_date))
+ref_grid <- tibble(reference_date = refs, i = seq_along(refs))
+fc_scores <- fc_scores |> left_join(ref_grid, by = "reference_date") |>
+  group_by(model_id, location) |> arrange(i) |>
+  # neighbors: the adjacent reference dates (one week apart) whose own latest week was not severely revised
+  mutate(use_prev = (lag(i) == i - 1 & lag(reference_date) == reference_date - 7 & lag(class) != "severe") %in% TRUE,
+         use_next = (lead(i) == i + 1 & lead(reference_date) == reference_date + 7 & lead(class) != "severe") %in% TRUE,
+         nb_n = use_prev + use_next,
+         # average whichever neighbors exist
+         nb_log = (ifelse(use_prev, lag(log_shift), 0) + ifelse(use_next, lead(log_shift), 0)) / nb_n,
+         excess = log_shift - nb_log) |>
+  ungroup()
+```
+
+The scores cover `r length(refs)` reference dates from `r format(min(refs), "%b %d %Y")` to `r format(max(refs), "%b %d %Y")`.
+
+```{r impact-plot}
+#| fig-height: 5
+imp <- fc_scores |> filter(is.finite(excess)) |> group_by(model, bin) |>
+  summarise(n = n(), excess = mean(excess), .groups = "drop")
+bin_n <- fc_scores |> filter(model == "baseline", is.finite(excess)) |> count(bin)
+ggplot(imp, aes(bin, excess, color = model, group = model)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_line(linewidth = 0.7) + geom_point(size = 2) +
+  scale_color_manual(NULL, values = MODEL_COLORS) +
+  scale_x_discrete(labels = \(b) paste0(b, "\n(n = ", bin_n$n[match(b, bin_n$bin)], ")")) +
+  labs(title = "Excess log-WIS by how much the latest week was later revised",
+       subtitle = "log-WIS minus the same model's log-WIS for the same state one week before and after; horizons 0-3 averaged",
+       x = "revision of the latest week in the release used (final vs first published)", y = "excess log-WIS")
+```
+
+```{r impact-horizon}
+#| fig-height: 4
+hz <- scores |> filter(location %in% states$location, scale == "log_shift") |>
+  inner_join(select(fc_scores, model_id, location, reference_date, class, i), by = c("model_id", "location", "reference_date")) |>
+  group_by(model_id, location, horizon) |> arrange(i) |>
+  mutate(use_prev = (lag(i) == i - 1 & lag(reference_date) == reference_date - 7 & lag(class) != "severe") %in% TRUE,
+         use_next = (lead(i) == i + 1 & lead(reference_date) == reference_date + 7 & lead(class) != "severe") %in% TRUE,
+         nb = (ifelse(use_prev, lag(wis), 0) + ifelse(use_next, lead(wis), 0)) / (use_prev + use_next),
+         excess = wis - nb) |> ungroup() |>
+  filter(is.finite(excess), class != "minor or none") |>
+  group_by(model = factor(short(model_id), MODEL_LEVELS), class, horizon) |> summarise(excess = mean(excess), .groups = "drop")
+ggplot(hz, aes(horizon, excess, color = model)) + geom_hline(yintercept = 0, color = "grey60") +
+  geom_line(linewidth = 0.7) + geom_point(size = 2) + facet_wrap(~class) +
+  scale_color_manual(NULL, values = MODEL_COLORS) +
+  labs(title = "Excess log-WIS by horizon, for forecasts made on major and severe revisions", y = "excess log-WIS")
+```
+
+```{r impact-share}
+share <- fc_scores |> group_by(model) |>
+  summarise(`mean log-WIS, all` = mean(log_shift),
+            `share of forecasts, severe` = mean(class == "severe"),
+            `mean excess, severe` = mean(excess[class == "severe"], na.rm = TRUE),
+            `mean excess, major` = mean(excess[class == "major"], na.rm = TRUE),
+            `share of total log-WIS from severe` = sum(log_shift[class == "severe"]) / sum(log_shift),
+            `share of total WIS from severe` = sum(natural[class == "severe"]) / sum(natural),
+            # how much lower the overall mean log-WIS would be if severe-revision forecasts scored like their neighbors
+            `mean log-WIS if severe scored like neighbors` = mean(ifelse(class == "severe" & is.finite(excess), nb_log, log_shift)),
+            .groups = "drop") |>
+  mutate(`improvement` = 1 - `mean log-WIS if severe scored like neighbors` / `mean log-WIS, all`)
+knitr::kable(share |> mutate(across(c(starts_with("share"), improvement), pct),
+                             across(where(is.double), \(x) round(x, 3))),
+             caption = "Contribution of forecasts made on severely revised data, 50 states and DC, 2024/25 and 2025/26")
+```
+
+```{r impact-seasons}
+knitr::kable(fc_scores |> filter(is.finite(excess)) |> group_by(season, class) |>
+               summarise(forecasts = n_distinct(paste(location, reference_date)),
+                         `excess log-WIS (all models)` = round(mean(excess), 3), .groups = "drop") |>
+               pivot_wider(names_from = class, values_from = c(forecasts, `excess log-WIS (all models)`)),
+             caption = "Excess log-WIS by season and revision class, averaged over the seven models")
+```
+
+```{r impact-size}
+size_tab <- fc_scores |> filter(is.finite(excess), class == "severe") |>
+  mutate(size = ifelse(abs(change) >= 20, "change >= 20 admissions", "change < 20 admissions")) |>
+  group_by(size) |> summarise(forecasts = n_distinct(paste(location, reference_date)),
+                              `excess log-WIS (all models)` = round(mean(excess), 3), .groups = "drop")
+knitr::kable(size_tab, caption = "Severe revisions split by the size of the change in admissions")
+```
+
+```{r impact-numbers}
+ex <- function(m, b) imp$excess[imp$model == m & imp$bin == b]
+dir_tab <- fc_scores |> filter(is.finite(excess), class != "minor or none") |>
+  group_by(direction, class) |> summarise(n = n_distinct(paste(location, reference_date)), excess = mean(excess), .groups = "drop")
+rng <- function(b) paste0(sprintf("%.2f", min(imp$excess[imp$bin == b])), " to ", sprintf("%.2f", max(imp$excess[imp$bin == b])))
+ranked <- imp |> filter(bin == "up > 100%") |> arrange(excess)
+```
+
+What the scores show:
+
+- **Large revisions cost accuracy, mostly past about +50%.** Excess log-WIS, ranging over the seven models:
+  - **above +100%** (`r bin_n$n[bin_n$bin == "up > 100%"]` forecasts): `r rng("up > 100%")`;
+  - **+50–100%:** `r rng("up 50-100%")`;
+  - **+25–50%:** `r rng("up 25-50%")`;
+  - **+10–25%:** `r rng("up 10-25%")`, no visible cost.
+- **Over-reports (first count too high) are rare but not free:** `r sum(dir_tab$n[startsWith(dir_tab$direction, "revised down")])` major or severe ones in two seasons, with an excess of `r rng("down >= 10%")`.
+- **The effect is concentrated, not pervasive.**
+  - Severe revisions are `r pct(share$"share of forecasts, severe"[1])` of forecasts but `r round(100 * min(share$"share of total log-WIS from severe"))`–`r round(100 * max(share$"share of total log-WIS from severe"))`% of total log-WIS.
+  - If those forecasts had scored like their neighbors, each model's overall mean log-WIS would fall by `r percent(min(share$improvement), 0.1)`–`r percent(max(share$improvement), 0.1)`. For comparison, the four top models' mean log-WIS spans `r round(min(share$"mean log-WIS, all"[1:4]), 3)`–`r round(max(share$"mean log-WIS, all"[1:4]), 3)`.
+- **Small severe revisions cost less, but not nothing.** Severe revisions with a change of fewer than 20 admissions have an excess of `r round(size_tab[[3]][size_tab$size == "change < 20 admissions"], 2)`, against `r round(size_tab[[3]][size_tab$size == "change >= 20 admissions"], 2)` for larger ones (table above). On the log scale a forecast of 5 against an outcome of 15 is a large miss, so excluding them would understate the cost in small states.
+- **The excess is largest at short horizons and persists to horizon 3.** A forecast anchored on a too-low last point is too low for the whole trajectory.
+- **Models differ in how much they are hurt.** Above +100%, the least hurt is `r ranked$model[1]` (`r round(ranked$excess[1], 2)`) and the most hurt `r ranked$model[nrow(ranked)]` (`r round(ranked$excess[nrow(ranked)], 2)`).
+
+## 5. Do the other data streams see the same thing?
+
+```{r nssp-availability}
+nssp_avail <- events |> group_by(season) |>
+  summarise(`latest NSSP week in the Wednesday release` = pct(mean(!is.na(nssp_pct_ed_0))), .groups = "drop")
+```
+
+Two real-time signals are compared with NHSN's first-published count:
+
+- **NSSP's % of ED visits for flu.** NSSP has its own release schedule. On Wednesday, NSSP's value for the same latest week was available in `r nssp_avail[[2]][1]` of state-weeks in `r nssp_avail$season[1]` (NSSP then published on Thursdays and Fridays), and in `r nssp_avail[[2]][2]` in `r nssp_avail$season[2]`. Only those weeks are used here, so the NSSP comparisons are effectively 2025/26 only. Using NSSP data published later in the week would overstate what was available at the forecast deadline.
+- **The percent of hospitals reporting**, and the completeness ratio, both from the Wednesday release. Available for weeks ending 2024-12-14 on.
+
+### Is NSSP itself revised?
+
+```{r nssp-revisions}
+nssp_rev <- events |> filter(!is.na(nssp_pct_ed_first), nssp_pct_ed_first >= 0.2) |>
+  transmute(stream = "NSSP % ED visits for flu", rev = nssp_pct_ed_final / nssp_pct_ed_first - 1)
+both <- bind_rows(nssp_rev, events |> transmute(stream = "NHSN admissions", rev = ratio - 1))
+knitr::kable(both |> group_by(stream) |>
+               summarise(weeks = n(), median = pct(median(rev)), `90th percentile` = pct(quantile(rev, 0.9)),
+                         `>= 10% either way` = pct(mean(abs(rev) >= 0.1)), `>= 50% either way` = pct(mean(abs(rev) >= 0.5))),
+             caption = "Revision of the value in the Wednesday release, lag 0, in-season settled weeks (NSSP weeks with at least 0.2% of visits)")
+```
+
+NSSP is revised too, mostly upward, but by much less, and it almost never has NHSN's extreme revisions. The likely reason: NSSP is a percentage of visits, so a facility that reports late drops out of both the numerator and the denominator, and the percentage stays roughly right. NHSN's count simply goes down. That makes NSSP a reasonable real-time reference for whether a drop in NHSN is real.
+
+### Week-over-week changes as published
+
+```{r wow-scatter}
+#| fig-height: 6
+cs <- events |> filter(!is.na(nssp_wow), !is.na(nhsn_wow))
+ggplot(cs, aes(nssp_wow, nhsn_wow)) +
+  geom_abline(color = "grey60") + geom_hline(yintercept = 0, color = "grey85") + geom_vline(xintercept = 0, color = "grey85") +
+  geom_point(data = filter(cs, class == "minor or none"), color = "grey75", size = 1, alpha = 0.6) +
+  geom_point(data = filter(cs, class != "minor or none"), aes(color = class), size = 1.8, alpha = 0.8) +
+  scale_color_manual(NULL, values = CLASS_COLORS) +
+  coord_cartesian(xlim = c(-1, 1), ylim = c(-2.5, 1.5)) +
+  scale_x_continuous(labels = \(x) pct(exp(x) - 1)) + scale_y_continuous(labels = \(x) pct(exp(x) - 1)) +
+  labs(title = "Week-over-week change in the latest week, as published: NHSN vs NSSP",
+       subtitle = paste0("each point a state x reference date with both in the Wednesday release (n = ", nrow(cs),
+                         "); colored by how much the NHSN latest week was later revised"),
+       x = "NSSP % ED visits for flu, change from the week before", y = "NHSN admissions, change from the week before")
+```
+
+How to read the scatter:
+
+- **Severe revisions sit below the diagonal**, often far below it. NHSN, as published, dropped while NSSP was flat or rising.
+- **The diagonal itself is crowded.** Plenty of minor-revision weeks also sit below it, because NSSP and NHSN do not track each other perfectly from week to week.
+
+So disagreement between NHSN and NSSP points in the right direction, but it is not a clean separator.
+
+### The hospitals reporting
+
+```{r hosp-scatter}
+#| fig-height: 5
+hs <- events |> filter(!is.na(completeness), !is.na(hosp_rev))
+pts <- function(p) p +
+  geom_point(data = filter(hs, class == "minor or none"), color = "grey75", size = 1, alpha = 0.6) +
+  geom_point(data = filter(hs, class != "minor or none"), aes(color = class), size = 1.6, alpha = 0.8) +
+  scale_color_manual(NULL, values = CLASS_COLORS) +
+  scale_y_log10(labels = \(x) paste0("×", signif(x, 2)), limits = c(0.5, 80))
+p_a <- pts(ggplot(hs, aes(pct_reporting_first / 100, ratio))) +
+  scale_x_continuous(labels = pct, limits = c(0, 1.02)) +
+  labs(title = "Percent reporting", x = "% of state's hospitals reporting", y = "final / first-published admissions")
+p_b <- pts(ggplot(hs, aes(completeness, ratio))) +
+  scale_x_continuous(labels = pct, limits = c(0, 1.3)) +
+  labs(title = "Completeness", x = "hospitals reporting / state's recent weeks", y = NULL)
+p_c <- pts(ggplot(hs, aes(exp(hosp_rev), ratio))) + geom_abline(color = "grey50", linetype = 2) +
+  scale_x_log10(labels = \(x) paste0("×", signif(x, 2)), limits = c(0.8, 80)) +
+  labs(title = "Known only later", x = "final / first-published hospitals reporting", y = NULL)
+(p_a + p_b + p_c) + plot_layout(guides = "collect") +
+  plot_annotation(title = "Under-reported weeks are weeks when hospitals had not reported yet",
+                  subtitle = "the left and middle panels use only the Wednesday release; the right panel uses the final count of hospitals")
+```
+
+**Right panel (known only later): revisions go with missing hospitals.** A week's admissions revision and its hospital-count revision are correlated at `r round(cor(log(hs$ratio), hs$hosp_rev, use = "complete"), 2)` on the log scale.
+
+- **In the extreme glitches**, admissions and hospitals are revised by the same factor (points on the dashed 1:1 line): whole groups of hospitals were missing.
+- **In ordinary weeks**, admissions are revised by more than the hospital count. Two explanations would fit: the late hospitals are larger than average, or hospitals that did report sent partial counts and completed them later.
+
+**Left and middle panels (available on the forecast date): only the extremes separate cleanly.** The raw percent reporting mixes in each state's usual level: some states never get above 85%. Completeness relative to the state's recent weeks removes that. In both, many severe revisions sit inside the grey mass of ordinary weeks. Only the glitches stand clearly apart.
+
+**Its value can also wear off.** NHSN could start holding back incomplete weeks, which would change what the signal means.
+
+### Could a simple rule flag bad weeks?
+
+Candidate rules, using only what was published in the Wednesday release:
+
+- **completeness:** the latest week has fewer hospitals reporting than the state's recent weeks, by the given percentage;
+- **percent reporting:** below a fixed percentage of the state's hospitals;
+- **NHSN–NSSP gap:** NHSN's week-over-week change is below NSSP's, on the log scale, by more than the given amount;
+- **NHSN drop alone:** NHSN fell by more than 20% from the week before, as a naive comparison;
+- **combinations** of these.
+
+Each rule is evaluated by:
+
+- **precision:** of the flagged forecasts, the share that really were severe (or major) revisions;
+- **recall:** of the severe (or major) revisions, the share that were flagged.
+
+```{r flags}
+fl <- events |> filter(!is.na(completeness))
+rules <- list(
+  "completeness <= 95%" = quote(completeness <= 0.95),
+  "completeness <= 90%" = quote(completeness <= 0.90),
+  "completeness <= 75%" = quote(completeness <= 0.75),
+  "% reporting < 80%" = quote(pct_reporting_first < 80),
+  "% reporting < 60%" = quote(pct_reporting_first < 60),
+  "NHSN-NSSP gap > 0.2" = quote(gap < -0.2),
+  "NHSN-NSSP gap > 0.5" = quote(gap < -0.5),
+  "NHSN drop > 20% alone" = quote(nhsn_wow < log(0.8)),
+  "completeness <= 90% AND NHSN-NSSP gap > 0.2" = quote(completeness <= 0.90 & gap < -0.2)
+)
+flag_tab <- purrr::imap_dfr(rules, \(r, name) {
+  f <- with(fl, eval(r)); ok <- !is.na(f)
+  sev <- fl$class[ok] == "severe"; maj <- fl$class[ok] != "minor or none"; f <- f[ok]
+  tibble(rule = name, evaluated = sum(ok), flagged = sum(f),
+         `precision (severe)` = pct(mean(sev[f])), `recall (severe)` = pct(sum(sev & f) / sum(sev)),
+         `precision (major)` = pct(mean(maj[f])), `recall (major)` = pct(sum(maj & f) / sum(maj)))
+})
+knitr::kable(flag_tab, caption = paste0("Flag rules on ", nrow(fl), " state-weeks with hospital counts (",
+                                         sum(fl$class == "severe"), " severe and ", sum(fl$class == "major"),
+                                         " major revisions); NSSP rules are evaluated only where the Wednesday release had NSSP's latest week"))
+```
+
+```{r rev-predict}
+fd <- filter(fl, completeness > 0, pct_reporting_first > 0, !is.na(gap))
+fits <- list("completeness" = lrev ~ log(completeness),
+             "% reporting" = lrev ~ log(pct_reporting_first),
+             "NHSN-NSSP gap" = lrev ~ gap,
+             "completeness + gap + NHSN change" = lrev ~ log(completeness) + gap + nhsn_wow)
+r2 <- sapply(fits, \(f) summary(lm(f, data = fd))$r.squared)
+knitr::kable(tibble(predictors = names(r2), `R²` = round(r2, 2)),
+             caption = paste0("How much of the variation in the log revision of the latest week each real-time signal explains (linear fits on the same ", nrow(fd), " state-weeks)"))
+```
+
+What the rules show:
+
+- **No simple rule is precise.** Severe revisions are `r pct(mean(fl$class == "severe"))` of these state-weeks, so even good rules flag many false alarms.
+- **Completeness is a slightly better yardstick than the raw percent reporting** (R² `r round(r2[["completeness"]], 2)` vs `r round(r2[["% reporting"]], 2)`), because it adjusts for each state's usual level.
+- **The NHSN–NSSP gap adds a little information that the hospital count lacks:** the combined fit explains `r round(r2[[4]], 2)` of the variation.
+- **The signals are better used as continuous inputs than as yes/no flags.** That points to a revision model conditioned on these signals rather than a rule.
+
+### What would a simple adjustment do?
+
+This is a sanity check, not a proposed method: how close to the final value would two naive corrections of the latest week have come?
+
+- **scale by hospitals:** divide the published count by the completeness (assume missing hospitals look like reporting ones);
+- **follow NSSP:** replace the latest week with the previous week's published count times NSSP's week-over-week change.
+
+```{r adjust}
+adj <- fl |> filter(completeness > 0, !is.na(gap)) |>
+  mutate(`as published` = pub_0,
+         `scale by hospitals` = pub_0 / pmin(completeness, 1),
+         `follow NSSP` = pub_1 * exp(nssp_wow),
+         `follow NSSP only when flagged` = ifelse(completeness <= 0.9 & gap < -0.2, pub_1 * exp(nssp_wow), pub_0)) |>
+  pivot_longer(c(`as published`, `scale by hospitals`, `follow NSSP`, `follow NSSP only when flagged`),
+               names_to = "estimate", values_to = "est") |>
+  mutate(err = log((final_0 + 1) / (est + 1)),
+         estimate = factor(estimate, c("as published", "scale by hospitals", "follow NSSP", "follow NSSP only when flagged")))
+adj_tab <- adj |> group_by(estimate, class) |>
+  summarise(mabs = median(abs(err)), med = median(err), .groups = "drop")
+knitr::kable(adj_tab |> mutate(across(c(mabs, med), \(x) round(x, 3))) |>
+               rename(`median |log error|` = mabs, `median log error` = med) |>
+               pivot_wider(names_from = class, values_from = c(`median |log error|`, `median log error`)),
+             caption = paste0("Error of the latest-week estimate relative to the final count (log scale; positive = still too low), ",
+                              n_distinct(paste(adj$location, adj$week_end)), " state-weeks with hospital counts and NSSP"))
+ae <- function(e, c) adj_tab$mabs[adj_tab$estimate == e & adj_tab$class == c]
+```
+
+The two corrections help in different places:
+
+- **Scaling by hospitals** brings the typical error of severe revisions from `r round(ae("as published", "severe"), 2)` to `r round(ae("scale by hospitals", "severe"), 2)`, and that of major ones from `r round(ae("as published", "major"), 2)` to `r round(ae("scale by hospitals", "major"), 2)`. But it over-corrects ordinary weeks, raising their error from `r round(ae("as published", "minor or none"), 3)` to `r round(ae("scale by hospitals", "minor or none"), 3)`: a few hospitals are missing in most weeks without the count being much too low.
+- **Following NSSP** gives `r round(ae("follow NSSP", "severe"), 2)` on severe revisions but `r round(ae("follow NSSP", "minor or none"), 2)` on ordinary weeks, because NSSP and NHSN week-over-week changes differ by a lot even when the data are fine.
+- **Following NSSP only when both flags fire** keeps ordinary weeks close to as published (`r round(ae("follow NSSP only when flagged", "minor or none"), 3)`) and gives `r round(ae("follow NSSP only when flagged", "severe"), 2)` on severe revisions.
+
+Both are crude. For example, they ignore that the hospitals missing in a week may be larger or smaller than typical. A model that combined the two signals would do better than either.
+
+## Summary and next steps
+
+**What we found:**
+
+- **Revisions of the latest week are common.** In 2024/25 and 2025/26, `r pct(mean(lag0$major))` of states' most recent in-season weeks were later revised by at least 10%, and `r pct(mean(lag0$severe))` by at least 50%. Nearly all of these revisions are upward, and nearly all of the error is in the most recent week.
+- **Only large revisions hurt the scores much.** The cost rises steeply above about +50%. Severe revisions are `r pct(share$"share of forecasts, severe"[1])` of forecasts and cost each model `r percent(min(share$improvement), 0.1)`–`r percent(max(share$improvement), 0.1)` of its mean log-WIS, concentrated in exactly those weeks and states.
+- **The under-reporting is largely specific to NHSN.** NSSP, a share of visits, revises much less and keeps rising through NHSN's glitches. But until 2025/26 it was not available by the Wednesday deadline.
+- **The hospital count is the best warning, but only for extremes.** The Wednesday release itself shows how many hospitals reported in the latest week. Compared with the state's recent weeks, that cleanly identifies the extreme glitches (Alabama, New Jersey, Arizona). For the more common moderate under-reports it is noisy.
+- **A naive correction helps where it matters, at a cost elsewhere.** Scaling the latest week by completeness reduces the error of large revisions but over-corrects ordinary weeks. A model conditioned on completeness and NSSP should do better than either rule.
+
+**Next steps, not done here:**
+
+1. **A counterfactual for the cost of revisions.** Refit one or two of the top models on each forecast date with the final data in place of the as-published data, and score both sets of forecasts. The difference is the cost of revisions with the model held fixed, without relying on neighboring weeks as controls. It would also show whether some models are more robust by design or only by luck.
+2. **Revision-aware inputs.** Options, roughly in order of effort:
+   - **Use the reporting-hospital count:** add completeness as a model feature, or scale the latest week up by it.
+   - **Drop or down-weight flagged weeks:** leave out the latest week when both flags fire.
+   - **Learn the revision distribution:** model the revisions conditional on completeness, as `idmodels.peak.revision.RevisionModel` already does unconditionally, and propagate draws.
+3. **Check whether the patterns persist** into 2026/27. NHSN's processing has changed between seasons, for example in how the Friday corrections work.

@@ -9,3 +9,10 @@ docs/
 **/__pycache__/
 *.pyc
 src/*/logs/
+
+# data and rendered outputs of analysis/data-revisions
+analysis/data-revisions/data/
+analysis/data-revisions/*.html
+analysis/data-revisions/*_files/
+analysis/data-revisions/*_cache/
+analysis/data-revisions/*.pdf
