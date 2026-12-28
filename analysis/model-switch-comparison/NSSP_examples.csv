@@ -1,0 +1,25 @@
+season,reference_date,location,abbreviation,location_name,why,rank_score
+2025/26,2025-12-06,02,AK,Alaska,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -121% of loc-season mean WIS),0.669318703298114
+2025/26,2025-12-13,09,CT,Connecticut,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -127% of loc-season mean WIS),0.898957162342581
+2025/26,2025-12-13,36,NY,New York,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -212% of loc-season mean WIS),2.40521389932592
+2025/26,2025-12-20,08,CO,Colorado,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -139% of loc-season mean WIS),1.05068486347872
+2025/26,2025-12-20,11,DC,District of Columbia,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -46% of loc-season mean WIS),0.645857593131233
+2025/26,2025-12-20,24,MD,Maryland,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -128% of loc-season mean WIS),0.982831289455343
+2025/26,2025-12-20,25,MA,Massachusetts,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -94% of loc-season mean WIS),0.453359551797128
+2025/26,2025-12-20,27,MN,Minnesota,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -103% of loc-season mean WIS),0.921935258589047
+2025/26,2025-12-20,34,NJ,New Jersey,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -49% of loc-season mean WIS),0.599984781913521
+2025/26,2025-12-20,38,ND,North Dakota,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -83% of loc-season mean WIS),1.03057130889308
+2025/26,2025-12-20,44,RI,Rhode Island,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -123% of loc-season mean WIS),1.56669581088179
+2025/26,2025-12-20,46,SD,South Dakota,4src_ar6xm1_nssp vs 4src_nssp (current): candidate better (WIS diff = -137% of loc-season mean WIS),0.71489401430946
+2025/26,2026-01-10,19,IA,Iowa,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +155% of loc-season mean WIS),1.30071238923092
+2025/26,2026-01-10,23,ME,Maine,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +165% of loc-season mean WIS),2.00834071009727
+2025/26,2026-01-10,27,MN,Minnesota,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +170% of loc-season mean WIS),1.35874935873274
+2025/26,2026-01-10,33,NH,New Hampshire,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +180% of loc-season mean WIS),2.64510881809027
+2025/26,2026-01-10,38,ND,North Dakota,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +151% of loc-season mean WIS),3.49445838669893
+2025/26,2026-01-10,42,PA,Pennsylvania,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +211% of loc-season mean WIS),1.34242034434001
+2025/26,2026-01-10,44,RI,Rhode Island,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +118% of loc-season mean WIS),1.5798775531247
+2025/26,2026-01-10,46,SD,South Dakota,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +169% of loc-season mean WIS),3.65555684171971
+2025/26,2026-01-10,50,VT,Vermont,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +134% of loc-season mean WIS),2.79849712543732
+2025/26,2026-01-10,51,VA,Virginia,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +211% of loc-season mean WIS),1.28738923488119
+2025/26,2026-01-10,55,WI,Wisconsin,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +236% of loc-season mean WIS),2.19973057944505
+2025/26,2026-02-14,41,OR,Oregon,4src_ar6xm1_nssp vs 4src_nssp (current): current better (WIS diff = +256% of loc-season mean WIS),2.16772743197012
