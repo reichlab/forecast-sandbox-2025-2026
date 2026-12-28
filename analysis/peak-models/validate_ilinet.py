@@ -22,6 +22,8 @@ import argparse
 import datetime
 import importlib.util
 import json
+import os
+import platform
 import sys
 import time
 import warnings
@@ -128,6 +130,53 @@ VARIANTS: dict[str, dict] = {
                         progress_bar=True),
 }
 
+# peakGB size-model tuning (December 2026; idmodels branch peakgb-size-tuning): the live UMass-peakGB configuration
+# (size core + SB, timing core + holiday) with one change at a time to the peak-size quantile regressions
+_LIVE = dict(size_feature_groups=["core", "sb"], timing_feature_groups=["core", "holiday"])
+TUNING_VARIANTS: dict[str, dict] = {
+    "T0": {},  # live control
+    # starting point of boosting
+    "Tmed": dict(size_init="median"),
+    "Tzero": dict(size_init="zero"),
+    "Tmm": dict(size_init="median_model"),
+    "Tbase": dict(size_init="baseline"),
+    # number of trees x learning rate (live: 100 x 0.05)
+    **{f"Tn{n}lr{str(lr)[2:]}": dict(size_n_estimators=n, size_learning_rate=lr)
+       for n in (100, 300, 1000) for lr in (0.05, 0.1, 0.2) if (n, lr) != (100, 0.05)},
+    # size training rows (live: from season week 5)
+    "Tw10": dict(size_train_min_week=10),
+    "Tw13": dict(size_train_min_week=13),
+    "Tw16": dict(size_train_min_week=16),
+    "Tew25": dict(size_early_weight=0.25),
+    # leaf size (live: 50)
+    "Tmcs20": dict(size_min_child_samples=20),
+    "Tmcs100": dict(size_min_child_samples=100),
+    # round two: the median start combined with the other settings that helped
+    "Tmed_lr1": dict(size_init="median", size_learning_rate=0.1),
+    "Tmed_n300lr05": dict(size_init="median", size_n_estimators=300),
+    "Tmed_n300lr1": dict(size_init="median", size_n_estimators=300, size_learning_rate=0.1),
+    "Tmed_w10": dict(size_init="median", size_train_min_week=10),
+    "Tmed_ew25": dict(size_init="median", size_early_weight=0.25),
+    "Tmm_lr1": dict(size_init="median_model", size_learning_rate=0.1),
+    # round three: milder starting points (partway from each level's own quantile to the median), learning rate 0.1
+    "Tw50_lr1": dict(size_init="median", size_init_weight=0.5, size_learning_rate=0.1),
+    "Tw75_lr1": dict(size_init="median", size_init_weight=0.75, size_learning_rate=0.1),
+    "Tw90_lr1": dict(size_init="median", size_init_weight=0.9, size_learning_rate=0.1),
+    # NHSN only: revision model over the last 20 weeks instead of 10 (margin for late upward revisions of the peak);
+    # the ILINet harness has its own revision model, so these are not meaningful there
+    "T0_rev20": dict(revision_max_lag=20),
+    "Tmed_lr1_rev20": dict(size_init="median", size_learning_rate=0.1, revision_max_lag=20),
+    "Tw50_lr1_rev20": dict(size_init="median", size_init_weight=0.5, size_learning_rate=0.1, revision_max_lag=20),
+    "Tw75_lr1_rev20": dict(size_init="median", size_init_weight=0.75, size_learning_rate=0.1, revision_max_lag=20),
+    # NHSN round four: revision ratios winsorized at 5x (c5), or at 5x and at 2.5x for releases with newest count >= 500
+    "T0_rev20_c5": dict(revision_max_lag=20, revision_max_ratio=5.0),
+    "Tmed_lr1_rev20_c5": dict(size_init="median", size_learning_rate=0.1, revision_max_lag=20, revision_max_ratio=5.0),
+    "T0_rev20_c5l25": dict(revision_max_lag=20, revision_max_ratio=5.0, revision_max_ratio_large=2.5),
+    "Tmed_lr1_rev20_c5l25": dict(size_init="median", size_learning_rate=0.1, revision_max_lag=20, revision_max_ratio=5.0,
+                                 revision_max_ratio_large=2.5),
+}
+VARIANTS.update({f"gbqr__{k}": {**_LIVE, **v} for k, v in TUNING_VARIANTS.items()})
+
 
 def load_strain() -> dict:
     """Final weekly A, B, A(H1), A(H3) positives by (geography, season) (WHO/NREVSS via the iddata S3 file; cached
@@ -216,7 +265,8 @@ def run_model(name: str, data: pd.DataFrame, seasons: list[str], realtime: bool 
         t0 = time.time()
         # no NHSN rows exist in `data`; fit() further restricts training to seasons before `season`
         model.fit(data, season, Q_LEVELS, strain=strain)
-        print(f"{name} {season}: fit {time.time() - t0:.0f}s", flush=True)
+        fit_seconds = time.time() - t0
+        print(f"{name} {season}: fit {fit_seconds:.0f}s", flush=True)
         if hasattr(model, "mcmc_stats_"):
             print(f"{name} {season}: MCMC {json.dumps(model.mcmc_stats_)}", flush=True)
         arrays, _ = season_targets(data, season, cfg)
@@ -257,7 +307,15 @@ def run_model(name: str, data: pd.DataFrame, seasons: list[str], realtime: bool 
         out = pd.concat(frames, ignore_index=True).assign(model=label, season=season)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out.to_parquet(out_path)
-        print(f"{label} {season}: {len(REF_SEASON_WEEKS)} reference dates, {time.time() - t0:.0f}s total", flush=True)
+        total_seconds = time.time() - t0
+        print(f"{label} {season}: {len(REF_SEASON_WEEKS)} reference dates, {total_seconds:.0f}s total", flush=True)
+        timing_path = OUT / "timings" / f"{label}_{season.replace('/', '-')}.json"
+        timing_path.parent.mkdir(parents=True, exist_ok=True)
+        timing_path.write_text(json.dumps({
+            "model": label, "season": season, "fit_seconds": fit_seconds, "total_seconds": total_seconds,
+            "size_fit_seconds": getattr(model, "size_fit_seconds_", None),
+            "timing_fit_seconds": getattr(model, "timing_fit_seconds_", None),
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS"), "host": platform.node()}))
 
 
 def wis(taus: np.ndarray, vals: np.ndarray, y: float) -> float:
@@ -303,6 +361,8 @@ def score(data: pd.DataFrame) -> pd.DataFrame:
         q = q.sort_values("tau")
         vals, y = q["value"].to_numpy(), float(tr["peak"])
         rec["wis_log"] = wis(taus, np.log(np.maximum(vals, 0) + SCORE_LOG_EPS), np.log(y + SCORE_LOG_EPS))
+        rec["wis"] = wis(taus, vals, y)  # raw ILINet scale, the analogue of FluSight's count-scale WIS
+        rec["q99_ratio"] = vals[-1] / y if y > 0 else np.nan
         rec["cov50"] = float(np.interp(0.25, taus, vals) <= y <= np.interp(0.75, taus, vals))
         rec["cov95"] = float(np.interp(0.025, taus, vals) <= y <= np.interp(0.975, taus, vals))
         rec["pit_size"] = float(np.interp(y, vals, taus, left=0.0, right=1.0))
@@ -312,7 +372,7 @@ def score(data: pd.DataFrame) -> pd.DataFrame:
 
 def summarize(scores: pd.DataFrame) -> None:
     st = scores.loc[scores["agg_level"] == "state"]
-    cols = ["log_score", "rps", "prob_pm1", "wis_log", "cov50", "cov95"]
+    cols = ["log_score", "rps", "prob_pm1", "wis", "wis_log", "cov50", "cov95"]
     pd.set_option("display.width", 200)
     print("\nStates, by season:")
     print(st.groupby(["season", "model"])[cols].mean().round(3).to_string())
@@ -328,6 +388,11 @@ def summarize(scores: pd.DataFrame) -> None:
     print(st.groupby([bins, "model"], observed=True)["log_score"].mean().unstack().round(2).to_string())
     print("\nlog-WIS by weeks from peak:")
     print(st.groupby([bins, "model"], observed=True)["wis_log"].mean().unstack().round(3).to_string())
+    if "q99_ratio" in st:
+        tail_bins = pd.cut(st["weeks_from_peak"], [-99, -7, -4, 0, 3, 6, 10, 99],
+                           labels=["<=-7", "-6..-4", "-3..0", "1..3", "4..6", "7..10", ">10"])
+        print("\nMedian 99% quantile / true peak by weeks from peak:")
+        print(st.groupby([tail_bins, "model"], observed=True)["q99_ratio"].median().unstack().round(2).to_string())
 
 
 def main():
@@ -336,6 +401,7 @@ def main():
     parser.add_argument("--seasons", nargs="+", default=["2018/19", "2019/20"])
     parser.add_argument("--score_only", action="store_true")
     parser.add_argument("--skip_existing", action="store_true")
+    parser.add_argument("--no_score", action="store_true", help="only run the models (for parallel cluster jobs)")
     parser.add_argument("--revisions", action="store_true",
                         help="realtime, plus revision simulation from ILINet vintages (label <name>@rtrev)")
     parser.add_argument("--realtime", action="store_true",
@@ -351,6 +417,8 @@ def main():
                 OUT / "forecasts" / f"{label}_{s.replace('/', '-')}.parquet").exists())]
             if seasons:
                 run_model(name, data, seasons, realtime=args.realtime, revisions=args.revisions)
+    if args.no_score:
+        return
     scores = score(data)
     scores.to_csv(OUT / "scores.csv", index=False)
     summarize(scores)

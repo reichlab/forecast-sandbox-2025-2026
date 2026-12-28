@@ -13,6 +13,9 @@ Usage (from the repository root, with the idmodels environment):
 """
 import argparse
 import datetime
+import json
+import os
+import platform
 import sys
 import time
 from pathlib import Path
@@ -70,6 +73,7 @@ def main():
     lag_table, latest = E.nhsn_clinical_tables()
     strain = final_strain(latest)
     models = {name: V.load_model(name) for name in args.models}
+    seconds = {name: {"forecast_seconds": [], "data_seconds": 0.0} for name in models}
     for ref in season_reference_dates(args.season):
         ref_date = datetime.date.fromisoformat(ref)
         todo = {n: m for n, m in models.items()
@@ -81,12 +85,27 @@ def main():
         season = season_of(ref_date)
         inputs.strain = E.strain_as_of(lag_table, ref_date, season, _week_map(season), strain)
         run_config = make_run_config(ref_date, OUT)
+        for name in todo:
+            seconds[name]["data_seconds"] += time.time() - t0
         for name, model in todo.items():
+            t1 = time.time()
             df = model.forecast(inputs, run_config)
+            seconds[name]["forecast_seconds"].append(time.time() - t1)
             out_dir = OUT / f"UMass-peak_{name}"
             out_dir.mkdir(parents=True, exist_ok=True)
             df.to_csv(out_dir / f"{ref}-UMass-peak_{name}.csv", index=False, na_rep="NA")
         print(f"{ref} {list(todo)}: {time.time() - t0:.0f}s", flush=True)
+    # first forecast of a season includes the fit; later ones reuse it
+    for name, model in models.items():
+        if not seconds[name]["forecast_seconds"]:
+            continue
+        path = OUT / "timings" / f"{name}_{args.season.replace('/', '-')}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "model": name, "season": args.season, **seconds[name],
+            "size_fit_seconds": getattr(model, "size_fit_seconds_", None),
+            "timing_fit_seconds": getattr(model, "timing_fit_seconds_", None),
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS"), "host": platform.node()}))
 
 
 if __name__ == "__main__":
